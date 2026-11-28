@@ -18,6 +18,7 @@ import yaml
 from src.research.benchmarks import LocationFinding
 from src.research.moe_sboed.v6.objective import cumulative_likelihood, scores
 from src.research.moe_sboed.v6.policy import build_policy, METHODS
+from src.research.moe_sboed.v6.contrast_schedule import contrast_plan
 from src.results.run_directory import allocate_run
 
 
@@ -45,6 +46,7 @@ def train(args, cfg, out):
     batch, micro, contrasts = (settings[k] for k in ("batch_size", "microbatch_size", "contrasts"))
     if batch % micro:
         raise ValueError("Effective batch must be divisible by microbatch size")
+    early_blocks, late_blocks, switch_after = contrast_plan(settings, args.smoke)
     if args.smoke:
         batch, micro, contrasts = 8, 4, 16
     target = 2 if args.smoke else settings["updates"]
@@ -82,6 +84,9 @@ def train(args, cfg, out):
                     torch_version=str(torch.__version__), cuda_version=torch.version.cuda,
                     gpu=props.name if props else None, gpu_memory_bytes=props.total_memory if props else None, job_id=os.getenv("SLURM_JOB_ID"),
                     array_task=os.getenv("SLURM_ARRAY_TASK_ID"), node=os.uname().nodename)
+    if settings.get("dense_contrasts"):
+        manifest["contrast_schedule"] = dict(switch_after_updates=switch_after,
+                                             early_blocks=early_blocks, late_blocks=late_blocks)
     if precision_aux:
         manifest.update(local_precision_weight=precision_weight, loaded_checkpoints=[])
     if joint_provider:
@@ -91,6 +96,7 @@ def train(args, cfg, out):
     put_json(out/"manifest.json", manifest)
     print(json.dumps(manifest), flush=True)
     likelihood = cumulative_likelihood if args.smoke else torch.compile(cumulative_likelihood, fullgraph=True)
+    contrast_draws = 0
     update = 0
     terminal_loss = None
     update_seconds = 0.
@@ -104,7 +110,8 @@ def train(args, cfg, out):
                 terms_sum = loss_sum.new_zeros(2)
             if joint_provider:
                 prefixes, labels = [], []
-            for _ in range(batch // micro):
+            active_blocks = early_blocks if update < switch_after else late_blocks
+            for micro, contrasts in active_blocks:
                 truth = torch.randn(micro, 4, generator=rng, dtype=torch.float64, device=device)
                 negatives = torch.randn(micro, contrasts, 4, generator=rng, dtype=torch.float64, device=device)
                 noise = torch.randn(micro, horizon, generator=rng, dtype=torch.float64, device=device)
@@ -134,6 +141,7 @@ def train(args, cfg, out):
             optimizer.step()
             if joint_provider:
                 provider_nll = update_posterior(model.posterior, provider_optimizer, torch.cat(prefixes), torch.cat(labels))
+            contrast_draws += sum(n * k for n, k in active_blocks)
             update += 1
             if update % settings["decay_every"] == 0:
                 for group in optimizer.param_groups:
@@ -144,6 +152,8 @@ def train(args, cfg, out):
             if update <= 2 or update % 25 == 0:
                 row = dict(update=update, gradient_norm=norm.item(),
                            update_seconds=update_seconds, elapsed_seconds=time.monotonic()-START)
+                if settings.get("dense_contrasts"):
+                    row["contrast_draws_per_update"] = sum(n*k for n,k in active_blocks)
                 if joint_provider:
                     row["provider_nll"] = provider_nll
                 if precision_aux:
@@ -164,7 +174,7 @@ def train(args, cfg, out):
     provider_budget = dict(provider_updates=update, provider_labeled_prefixes=update*batch,
                            provider_pretraining_episodes=0) if joint_provider else {}
     put_json(out/"budget.json", dict(**provider_budget, updates=update, fresh_training_episodes=update*batch,
-             simulated_observations=update*batch*horizon, contrast_stage_likelihoods=update*batch*horizon*contrasts,
+             simulated_observations=update*batch*horizon, contrast_stage_likelihoods=contrast_draws*horizon,
              inherited_episodes=0, elapsed_seconds=time.monotonic()-START, cpu_seconds=cpu.ru_utime+cpu.ru_stime,
              peak_rss_kib=cpu.ru_maxrss, peak_gpu_allocated_bytes=torch.cuda.max_memory_allocated() if device.type == "cuda" else None))
     put_json(out/"status.json", dict(status=status, completed_updates=update, target_updates=target,
