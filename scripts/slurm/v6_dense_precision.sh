@@ -4,6 +4,12 @@ study=${V6_STUDY_DIR:?}
 project=${V6_PROJECT_DIR:?}
 previous=${V6_REFERENCE_DIR:?}
 cd "$(git rev-parse --show-toplevel)"
+cfg=${V6_PAIR_CONFIG:-configs/moe_sboed/v6/observed_precision_dense_seed101.yaml}
+case "$cfg" in
+    configs/moe_sboed/v6/observed_precision_dense_seed101.yaml) label=v6d ;;
+    configs/moe_sboed/v6/observed_shared_ac_seed101.yaml) label=v6ac ;;
+    *) echo "Unsupported paired study config $cfg" >&2; exit 2 ;;
+esac
 case ${1:?} in
 submit)
     mkdir "$study/jobs"
@@ -12,7 +18,7 @@ submit)
     submit() {
         local name=$1
         shift
-        job=$(sbatch --parsable --kill-on-invalid-dep=yes "$@" -J "v6d-$name" -o "$study/$name-%A_%a.log" scripts/slurm/v6_dense_precision.sh "$name")
+        job=$(sbatch --parsable --kill-on-invalid-dep=yes "$@" -J "$label-$name" -o "$study/$name-%A_%a.log" scripts/slurm/v6_dense_precision.sh "$name")
         echo "$name $job" | tee -a "$study/jobs/ids"
     }
     submit smoke "${gpu[@]}" -t 00:15:00
@@ -25,10 +31,9 @@ smoke|train|report)
     export PATH="$CONDA_PREFIX/bin:$PATH" PYTHONPATH=. PYTHONUNBUFFERED=1 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=2
     if [[ $1 == report ]]; then
         sacct -X -j "$(awk '{print $2}' "$study/jobs/ids" | paste -sd,)" -P --format=JobID,State,Elapsed,ExitCode,AllocTRES > "$study/accounting.tsv"
-        python -m tools.moe_sboed.v6.dense_precision_result "$study" "$previous"
+        python -m tools.moe_sboed.v6.dense_precision_result "$study" "$previous" "$cfg"
         exit
     fi
-    cfg=configs/moe_sboed/v6/observed_precision_dense_seed101.yaml
     methods=(moe-sboed moe-sboed-uniform)
     flags=(--moe-sboed-v6 --config "$cfg")
     if [[ $1 == smoke ]]; then

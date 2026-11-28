@@ -69,9 +69,13 @@ class ObservedHistoryMoE(nn.Module):
             weights = self.router(context).softmax(dim=-1)
         return context, features, weights
 
-    def design_logits(self, state, stage):
+    def policy_step(self, state, stage):
         context, features, weights = self.mixture(state, stage)
-        return self.head(context + (weights.unsqueeze(-1) * features).sum(dim=1))
+        mixed = (weights.unsqueeze(-1) * features).sum(dim=1)
+        return self.head(context + mixed), features, weights, mixed
+
+    def design_logits(self, state, stage):
+        return self.policy_step(state, stage)[0]
 
     def forward(self, features, stage):
         history = features[:, 1:].reshape(len(features), self.horizon, 4)

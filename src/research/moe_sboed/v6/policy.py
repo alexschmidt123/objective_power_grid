@@ -60,9 +60,9 @@ def build_policy(method, cfg, benchmark):
         return RelativeHistoryMoE(method, cfg["horizon"])
     if architecture in ("observed_history_moe", "structured_history_moe"):
         from src.research.moe_sboed.v6.observed_history import ObservedHistoryMoE
-        allowed = ("terminal_spce", "terminal_spce_local_precision") if architecture == "observed_history_moe" else ("terminal_spce",)
+        allowed = ("terminal_spce", "terminal_spce_local_precision", "shared_variational_actor_critic") if architecture == "observed_history_moe" else ("terminal_spce",)
         if benchmark.name != "location_finding" or cfg["training"]["objective"] not in allowed:
-            raise ValueError("Observed-history pilot requires location finding and full-horizon sPCE")
+            raise ValueError("Unsupported observed-history location objective")
         if architecture == "structured_history_moe":
             from src.research.moe_sboed.v6.structured_history import StructuredHistoryMoE
             return StructuredHistoryMoE(method, cfg["horizon"])

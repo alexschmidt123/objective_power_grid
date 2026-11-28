@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 
-def read_arm(root, i, bank):
+def read_arm(root, i, bank, *, objective="terminal_spce_local_precision"):
     path = Path((root / f"{i}.path").read_text().strip())
     with np.load(path / f"{bank}_evaluation.npz", allow_pickle=False) as data:
         scores = data["scores"].copy()
@@ -14,9 +14,10 @@ def read_arm(root, i, bank):
     manifest = json.loads((path / "manifest.json").read_text())
     arch = ("observed_history_moe","relative_history_moe")[i // 2]
     method = ("moe-sboed","moe-sboed-uniform")[i % 2]
+    weight, contrasts = (None, 0) if objective == "shared_variational_actor_critic" else (.5, 8000)
     if (manifest["architecture"], receipt["method"], receipt["seed"], manifest["objective"],
-        manifest["local_precision_weight"], manifest["train_contrasts"], manifest["initialization"]) != (
-        arch,method,101,"terminal_spce_local_precision",.5,8000,"from_scratch"):
+        manifest.get("local_precision_weight"), manifest["train_contrasts"], manifest["initialization"]) != (
+        arch,method,101,objective,weight,contrasts,"from_scratch"):
         raise ValueError(f"Incorrect arm {i}")
     if scores.shape!=(2000,) or not np.isfinite(scores).all():
         raise ValueError("Incomplete score vector")

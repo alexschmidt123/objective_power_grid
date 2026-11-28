@@ -41,14 +41,26 @@ def train(args, cfg, out):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     settings = cfg["training"]
     horizon, seed = cfg["horizon"], cfg["seed"]
-    if settings["initialization"] != "from_scratch" or settings["objective"] not in ("terminal_spce", "terminal_sace", "terminal_spce_local_precision"):
-        raise ValueError("Expected fresh full-horizon contrastive training")
+    shared_ac = settings["objective"] == "shared_variational_actor_critic"
+    if shared_ac:
+        from src.research.moe_sboed.v6 import shared_actor_critic
+        ac = settings["shared_actor_critic"]
+        shared_actor_critic.validate(ac)
+        if (cfg.get("architecture") != "observed_history_moe" or args.method not in METHODS[:2]
+                or settings["contrasts"] != 0 or settings.get("dense_contrasts")):
+            raise ValueError("Shared actor-critic requires the observed-history pair and zero contrasts")
+    if settings["initialization"] != "from_scratch" or settings["objective"] not in ("terminal_spce", "terminal_sace", "terminal_spce_local_precision", "shared_variational_actor_critic"):
+        raise ValueError("Expected a supported from-scratch training objective")
     batch, micro, contrasts = (settings[k] for k in ("batch_size", "microbatch_size", "contrasts"))
     if batch % micro:
         raise ValueError("Effective batch must be divisible by microbatch size")
-    early_blocks, late_blocks, switch_after = contrast_plan(settings, args.smoke)
     if args.smoke:
-        batch, micro, contrasts = 8, 4, 16
+        batch, micro, contrasts = 8, 4, 0 if shared_ac else 16
+    if shared_ac:
+        early_blocks = late_blocks = [(micro, 0)] * (batch // micro)
+        switch_after = settings["updates"]
+    else:
+        early_blocks, late_blocks, switch_after = contrast_plan(settings, args.smoke)
     target = 2 if args.smoke else settings["updates"]
     bench = LocationFinding(cfg)
     torch.manual_seed(seed)
@@ -89,13 +101,15 @@ def train(args, cfg, out):
                                              early_blocks=early_blocks, late_blocks=late_blocks)
     if precision_aux:
         manifest.update(local_precision_weight=precision_weight, loaded_checkpoints=[])
+    if shared_ac:
+        manifest.update(loaded_checkpoints=[], added_parameters=0, shared_actor_critic=ac)
     if joint_provider:
         manifest.update(dtype="float32 policy and posterior; float64 physical trajectories and sPCE",
                         loaded_checkpoints=[], provider_warmup_updates=0,
                         posterior_training="one simulator-labeled prefix per on-policy episode per update")
     put_json(out/"manifest.json", manifest)
     print(json.dumps(manifest), flush=True)
-    likelihood = cumulative_likelihood if args.smoke else torch.compile(cumulative_likelihood, fullgraph=True)
+    likelihood = cumulative_likelihood if args.smoke or shared_ac else torch.compile(cumulative_likelihood, fullgraph=True)
     contrast_draws = 0
     update = 0
     terminal_loss = None
@@ -106,6 +120,8 @@ def train(args, cfg, out):
             tick = time.monotonic()
             optimizer.zero_grad(set_to_none=True)
             loss_sum = torch.zeros((), dtype=torch.float64, device=device)
+            if shared_ac:
+                ac_sums = loss_sum.new_zeros(4)
             if precision_aux:
                 terms_sum = loss_sum.new_zeros(2)
             if joint_provider:
@@ -115,7 +131,12 @@ def train(args, cfg, out):
                 truth = torch.randn(micro, 4, generator=rng, dtype=torch.float64, device=device)
                 negatives = torch.randn(micro, contrasts, 4, generator=rng, dtype=torch.float64, device=device)
                 noise = torch.randn(micro, horizon, generator=rng, dtype=torch.float64, device=device)
-                if joint_provider:
+                if shared_ac:
+                    exploration = torch.randn(micro, horizon, 2, generator=rng, dtype=truth.dtype, device=device)
+                    ac_loss, metrics = shared_actor_critic.training_terms(bench, model, truth, noise, exploration, ac)
+                    values = -ac_loss
+                    ac_sums += metrics.sum(0) / batch
+                elif joint_provider:
                     actions, obs = trajectory(bench, model, truth, noise)
                     ll = likelihood(bench, torch.cat((truth[:,None], negatives),1), actions, obs)
                     values = ll[:,0] - logmeanexp(ll)
@@ -135,9 +156,9 @@ def train(args, cfg, out):
                 loss.backward()
                 loss_sum += loss.detach()
             terminal_loss = loss_sum.item()
-            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), math.inf, error_if_nonfinite=True)
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), ac["gradient_clip"] if shared_ac else math.inf, error_if_nonfinite=True)
             if not math.isfinite(terminal_loss):
-                raise FloatingPointError("Nonfinite terminal contrastive bound")
+                raise FloatingPointError("Nonfinite training objective")
             optimizer.step()
             if joint_provider:
                 provider_nll = update_posterior(model.posterior, provider_optimizer, torch.cat(prefixes), torch.cat(labels))
@@ -156,7 +177,9 @@ def train(args, cfg, out):
                     row["contrast_draws_per_update"] = sum(n*k for n,k in active_blocks)
                 if joint_provider:
                     row["provider_nll"] = provider_nll
-                if precision_aux:
+                if shared_ac:
+                    row.update(zip(("variational_return", "actor_loss", "critic_loss", "posterior_nll"), ac_sums.tolist()))
+                elif precision_aux:
                     row["spce"], row["local_precision"] = terms_sum.tolist()
                     row["training_objective"] = -terminal_loss
                 else:
@@ -173,6 +196,8 @@ def train(args, cfg, out):
     cpu = resource.getrusage(resource.RUSAGE_SELF)
     provider_budget = dict(provider_updates=update, provider_labeled_prefixes=update*batch,
                            provider_pretraining_episodes=0) if joint_provider else {}
+    if shared_ac:
+        provider_budget.update(shared_optimizer_steps=update, supervised_history_prefixes=update*batch*horizon)
     put_json(out/"budget.json", dict(**provider_budget, updates=update, fresh_training_episodes=update*batch,
              simulated_observations=update*batch*horizon, contrast_stage_likelihoods=contrast_draws*horizon,
              inherited_episodes=0, elapsed_seconds=time.monotonic()-START, cpu_seconds=cpu.ru_utime+cpu.ru_stime,
