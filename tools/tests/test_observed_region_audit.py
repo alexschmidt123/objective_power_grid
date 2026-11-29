@@ -3,13 +3,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import numpy as np
 import torch
 
 from src.research.benchmarks import Benchmark, LocationFinding
 from src.research.moe_sboed.v6.observed_history import ObservedHistoryMoE
 from tools.moe_sboed.v6.observed_region_audit import DEV_BANK, check_settings, load_models, verified
-from tools.moe_sboed.v6.observed_regions import branch_values, readouts, rng, rollout_prefix
+from tools.moe_sboed.v6.observed_regions import branch_values, readouts, rng, rollout_prefix, state_from_prefix
 from tools.moe_sboed.v6.region_statistics import report
 
 
@@ -48,7 +47,6 @@ class AuditTests(unittest.TestCase):
             noise = torch.randn(2, 3, generator=rng(21), dtype=torch.double)
             actions, obs = rollout_prefix(model, bench, truth, noise, 2)
             physical, gate = readouts(model, bench, actions, obs)
-            from tools.moe_sboed.v6.observed_regions import state_from_prefix
             state = state_from_prefix(model, bench, actions, obs)
             torch.testing.assert_close(physical[:, 0], bench.feasible(model.design_logits(state, 2), (), 3))
             torch.testing.assert_close(gate.sum(-1), torch.ones(2, dtype=torch.double))
@@ -83,6 +81,46 @@ class AuditTests(unittest.TestCase):
         selection = q[:2].max() - q[:2].mean()
         fusion = q[:2].mean() - q[2]
         torch.testing.assert_close(coverage + selection + fusion, best - q[2])
+
+    def test_multistep_continuation_reacts_to_each_branch(self):
+        class Feedback(EmptyPolicy):
+            horizon = 2
+
+            def update_history(self, state, token, stage):
+                return token[:, -1:]
+
+            def design_logits(self, state, stage):
+                return state
+
+        class Unconstrained(LinearSensor):
+            def feasible(self, logits, past, horizon):
+                return logits
+
+        bench = Unconstrained()
+        empty = torch.empty(1, 0, 1, dtype=torch.double)
+        candidates = torch.tensor([[-1.], [.5]], dtype=torch.double)
+        truth = torch.tensor([[.3], [-1.]], dtype=torch.double)
+        inner = torch.tensor([[-.5], [0.], [.5], [1.]], dtype=torch.double)
+        noise = torch.tensor([[.2, .1], [-.1, .3]], dtype=torch.double)
+        values, _ = branch_values(bench, Feedback(), empty, empty, candidates, truth, inner, noise)
+        for i, latent in enumerate(truth):
+            for j, action in enumerate(candidates):
+                first = action * latent + noise[i, 0]
+                second = first * latent + noise[i, 1]
+                joint = bench.log_likelihood(first, inner * action) + bench.log_likelihood(second, inner * first)
+                positive = bench.log_likelihood(first, latent * action) + bench.log_likelihood(second, latent * first)
+                torch.testing.assert_close(values[i, j], positive - joint.logsumexp(0) + math.log(len(inner)))
+
+    def test_scope_guard_accepts_only_paired_diagnostic(self):
+        from src.research.project_scope import guard
+        cfg = "configs/moe_sboed/v6/observed_regions_seed101.yaml"
+        base = ["--moe-sboed-v6", "--config", cfg]
+        self.assertTrue(guard(base + ["--observed-region-audit"]))
+        with self.assertRaises(ValueError):
+            guard(base)
+        with self.assertRaisesRegex(ValueError, "paired diagnostic config"):
+            guard(["--moe-sboed-v6", "--observed-region-audit", "--config",
+                   "configs/moe_sboed/v6/observed_history_seed101.yaml"])
 
     def test_reject_foreign_bank_and_checkpoint(self):
         with tempfile.TemporaryDirectory() as name:
