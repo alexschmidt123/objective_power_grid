@@ -112,7 +112,8 @@ def train(args, cfg, out):
     if shared_ac:
         manifest.update(loaded_checkpoints=[], added_parameters=0, shared_actor_critic=ac)
     if posterior_mixture:
-        manifest.update(loaded_checkpoints=[], prefix_fit_weight=1.0, gradient_clip=settings["gradient_clip"])
+        manifest.update(loaded_checkpoints=[], prefix_fit_weight=1.0, gradient_clip=settings["gradient_clip"],
+                        expert_initialization=model.expert_initialization)
     if joint_provider:
         manifest.update(dtype="float32 policy and posterior; float64 physical trajectories and sPCE",
                         loaded_checkpoints=[], provider_warmup_updates=0,

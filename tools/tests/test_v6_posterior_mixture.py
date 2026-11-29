@@ -72,3 +72,33 @@ def test_causal_matched_pair_and_calibration():
     assert abs(initial["gain_over_prior_nats"]) < 1e-12
     assert .84 < initial["hpd90_fraction"] < .95
     assert len(report["stages"]) == 4
+
+
+@pytest.mark.parametrize("method", ["moe-sboed", "moe-sboed-uniform"])
+def test_identical_experts_config(method):
+    from pathlib import Path
+    import yaml
+    from src.research.moe_sboed.v6.policy import build_policy
+
+    folder = Path(__file__).resolve().parents[2] / "configs/moe_sboed/v6"
+    cfg = yaml.safe_load((folder / "posterior_mixture_identical_seed101.yaml").read_text())
+    original = yaml.safe_load((folder / "posterior_mixture_seed101.yaml").read_text())
+    torch.manual_seed(101)
+    model = build_policy(method, cfg, BENCH)
+    torch.manual_seed(101)
+    ref = build_policy(method, original, BENCH)
+    assert cfg["training"].pop("expert_initialization") == "identical" and cfg == original
+    for name, p in model.named_parameters():
+        if not name.startswith("experts.") or name.startswith("experts.0."):
+            assert torch.equal(p, dict(ref.named_parameters())[name])
+    for params in zip(*(expert.parameters() for expert in model.experts)):
+        assert len({p.data_ptr() for p in params}) == 4
+        assert all(p.requires_grad and torch.equal(p, params[0]) for p in params)
+    assert not torch.equal(ref.experts[0].density[0].weight, ref.experts[1].density[0].weight)
+    truth = torch.randn(4, 4, dtype=DT)
+    noise = torch.randn(4, model.horizon, dtype=DT)
+    gain, prefix = training_terms(BENCH, model, truth, noise)
+    (-(gain + prefix).mean()).backward()
+    for params in zip(*(expert.parameters() for expert in model.experts)):
+        for p in params:
+            torch.testing.assert_close(p.grad, params[0].grad, atol=1e-10, rtol=1e-10)

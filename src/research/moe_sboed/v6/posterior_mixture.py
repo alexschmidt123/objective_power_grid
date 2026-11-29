@@ -54,13 +54,21 @@ class PosteriorExpert(nn.Module):
 class PosteriorMixture(nn.Module):
     kind = "posterior_mixture_moe"
 
-    def __init__(self, method, horizon):
+    def __init__(self, method, horizon, expert_initialization="independent"):
         super().__init__()
         if method not in METHODS[:2] or horizon < 1:
             raise ValueError("Expected learned or Uniform routing and a positive horizon")
         self.horizon = horizon
         self.encoder = nn.Sequential(nn.Linear(3, 256), nn.ReLU(), nn.Linear(256, 16))
         self.experts = nn.ModuleList(PosteriorExpert() for _ in range(4))
+        if expert_initialization not in ("independent", "identical"):
+            raise ValueError(f"Unknown expert initialization: {expert_initialization}")
+        self.expert_initialization = expert_initialization
+        if expert_initialization == "identical":
+            # Draw all slots first to preserve the seeded head and router in both arms.
+            first = self.experts[0].state_dict()
+            for expert in self.experts[1:]:
+                expert.load_state_dict(first)
         self.head = nn.Linear(32, 2)
         self.router = None
         if method == METHODS[0]:

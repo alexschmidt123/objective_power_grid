@@ -55,7 +55,7 @@ def build_policy(method, cfg, benchmark):
         from src.research.moe_sboed.v6.posterior_mixture import PosteriorMixture
         if benchmark.name != "location_finding" or cfg["training"]["objective"] != "terminal_variational_mixture":
             raise ValueError("Posterior mixture requires the two-source location variational objective")
-        return PosteriorMixture(method, cfg["horizon"])
+        return PosteriorMixture(method, cfg["horizon"], cfg["training"].get("expert_initialization", "independent"))
     if architecture == "scientific_role_moe":
         from src.research.moe_sboed.v6.role_belief import ScientificRoleMoE
         if cfg["training"]["objective"] != "terminal_spce":

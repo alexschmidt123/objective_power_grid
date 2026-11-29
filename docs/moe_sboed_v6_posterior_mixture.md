@@ -55,3 +55,17 @@ bash run.sh --moe-sboed-v6 --config "$cfg" --seed 101 --method moe-sboed-uniform
 bash run.sh --moe-sboed-v6 --config "$cfg" --method moe-sboed --evaluate --run-dir "$learned_run"
 bash run.sh --moe-sboed-v6 --config "$cfg" --method moe-sboed-uniform --evaluate --run-dir "$uniform_run"
 ```
+
+## Identical expert initialization control
+
+Use `configs/moe_sboed/v6/posterior_mixture_identical_seed101.yaml` with
+either routing method in the commands above. Every expert starts with an
+exact copy of the first fresh expert's density and design parameters. All
+four own their weights and train on the common batch. Both configurations
+draw the same initial encoder, head and (for learned routing) router for a
+given seed. The objective and frozen evaluation protocol are identical.
+
+With the initial quarter weights, identical expert outputs and deterministic
+symmetric updates, the experts can remain identical. In exact arithmetic the
+router has no initial expert preference to learn. This control tests whether
+starting differences matter. It introduces no expert-specific noise.
