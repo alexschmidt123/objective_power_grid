@@ -122,9 +122,13 @@ def main():
         temp.flush()
         os.link(temp.name, destination)
     print(json.dumps(receipt), flush=True)
-    if cfg.get("architecture") in ("scientific_role_moe", "belief_expert_history", "observed_history_moe", "structured_history_moe", "relative_history_moe"):
+    if cfg.get("architecture") in ("posterior_mixture_moe", "scientific_role_moe", "belief_expert_history", "observed_history_moe", "structured_history_moe", "relative_history_moe"):
         from tools.moe_sboed.v6.belief_timing import record_design_timing
         record_design_timing(args.run_dir, model, LocationFinding(cfg), cfg["horizon"])
+    if cfg.get("architecture") == "posterior_mixture_moe" and not args.development:
+        from src.research.moe_sboed.v6.posterior_calibration import check
+        from src.research.moe_sboed.v6.train import put_json
+        put_json(args.run_dir / "posterior_calibration.json", check(model, LocationFinding(cfg)))
 
 
 if __name__ == "__main__":

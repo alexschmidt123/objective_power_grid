@@ -42,6 +42,11 @@ def train(args, cfg, out):
     settings = cfg["training"]
     horizon, seed = cfg["horizon"], cfg["seed"]
     shared_ac = settings["objective"] == "shared_variational_actor_critic"
+    posterior_mixture = settings["objective"] == "terminal_variational_mixture"
+    if posterior_mixture:
+        from src.research.moe_sboed.v6 import posterior_mixture as mixture
+        if cfg["architecture"] != "posterior_mixture_moe" or settings["contrasts"] or settings.get("dense_contrasts"):
+            raise ValueError("Posterior mixture uses zero training contrasts")
     if shared_ac:
         from src.research.moe_sboed.v6 import shared_actor_critic
         ac = settings["shared_actor_critic"]
@@ -49,14 +54,14 @@ def train(args, cfg, out):
         if (cfg.get("architecture") != "observed_history_moe" or args.method not in METHODS[:2]
                 or settings["contrasts"] != 0 or settings.get("dense_contrasts")):
             raise ValueError("Shared actor-critic requires the observed-history pair and zero contrasts")
-    if settings["initialization"] != "from_scratch" or settings["objective"] not in ("terminal_spce", "terminal_sace", "terminal_spce_local_precision", "shared_variational_actor_critic"):
+    if settings["initialization"] != "from_scratch" or settings["objective"] not in ("terminal_spce", "terminal_sace", "terminal_spce_local_precision", "shared_variational_actor_critic", "terminal_variational_mixture"):
         raise ValueError("Expected a supported from-scratch training objective")
     batch, micro, contrasts = (settings[k] for k in ("batch_size", "microbatch_size", "contrasts"))
     if batch % micro:
         raise ValueError("Effective batch must be divisible by microbatch size")
     if args.smoke:
-        batch, micro, contrasts = 8, 4, 0 if shared_ac else 16
-    if shared_ac:
+        batch, micro, contrasts = 8, 4, 0 if shared_ac or posterior_mixture else 16
+    if shared_ac or posterior_mixture:
         early_blocks = late_blocks = [(micro, 0)] * (batch // micro)
         switch_after = settings["updates"]
     else:
@@ -106,13 +111,15 @@ def train(args, cfg, out):
         manifest.update(local_precision_weight=precision_weight, loaded_checkpoints=[])
     if shared_ac:
         manifest.update(loaded_checkpoints=[], added_parameters=0, shared_actor_critic=ac)
+    if posterior_mixture:
+        manifest.update(loaded_checkpoints=[], prefix_fit_weight=1.0, gradient_clip=settings["gradient_clip"])
     if joint_provider:
         manifest.update(dtype="float32 policy and posterior; float64 physical trajectories and sPCE",
                         loaded_checkpoints=[], provider_warmup_updates=0,
                         posterior_training="one simulator-labeled prefix per on-policy episode per update")
     put_json(out/"manifest.json", manifest)
     print(json.dumps(manifest), flush=True)
-    likelihood = cumulative_likelihood if args.smoke or shared_ac else torch.compile(cumulative_likelihood, fullgraph=True)
+    likelihood = cumulative_likelihood if args.smoke or shared_ac or posterior_mixture else torch.compile(cumulative_likelihood, fullgraph=True)
     contrast_draws = 0
     update = 0
     terminal_loss = None
@@ -125,7 +132,7 @@ def train(args, cfg, out):
             loss_sum = torch.zeros((), dtype=torch.float64, device=device)
             if shared_ac:
                 ac_sums = loss_sum.new_zeros(4)
-            if precision_aux:
+            if precision_aux or posterior_mixture:
                 terms_sum = loss_sum.new_zeros(2)
             if joint_provider:
                 prefixes, labels = [], []
@@ -139,6 +146,10 @@ def train(args, cfg, out):
                     ac_loss, metrics = shared_actor_critic.training_terms(bench, model, truth, noise, exploration, ac)
                     values = -ac_loss
                     ac_sums += metrics.sum(0) / batch
+                elif posterior_mixture:
+                    terminal, prefix = mixture.training_terms(bench, model, truth, noise)
+                    values = terminal + prefix
+                    terms_sum += torch.stack((terminal.detach().sum(), prefix.detach().sum())) / batch
                 elif joint_provider:
                     actions, obs = trajectory(bench, model, truth, noise)
                     ll = likelihood(bench, torch.cat((truth[:,None], negatives),1), actions, obs)
@@ -182,6 +193,8 @@ def train(args, cfg, out):
                     row["provider_nll"] = provider_nll
                 if shared_ac:
                     row.update(zip(("variational_return", "actor_loss", "critic_loss", "posterior_nll"), ac_sums.tolist()))
+                elif posterior_mixture:
+                    row["terminal_variational_gain"], row["prefix_log_density"] = terms_sum.tolist()
                 elif precision_aux:
                     row["spce"], row["local_precision"] = terms_sum.tolist()
                     row["training_objective"] = -terminal_loss
@@ -199,6 +212,8 @@ def train(args, cfg, out):
     cpu = resource.getrusage(resource.RUSAGE_SELF)
     provider_budget = dict(provider_updates=update, provider_labeled_prefixes=update*batch,
                            provider_pretraining_episodes=0) if joint_provider else {}
+    if posterior_mixture:
+        provider_budget.update(supervised_history_prefixes=update*batch*horizon)
     if shared_ac:
         provider_budget.update(shared_optimizer_steps=update, supervised_history_prefixes=update*batch*horizon)
     put_json(out/"budget.json", dict(**provider_budget, updates=update, fresh_training_episodes=update*batch,
