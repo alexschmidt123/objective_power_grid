@@ -157,6 +157,9 @@ for _scope_arg in "${_scope_args[@]}"; do
     fi
     if [[ "$_scope_arg" == "--moe-sboed-v6" ]]; then
         for arg in "${_scope_args[@]}"; do
+            if [[ "$arg" == "--decision-region-audit" ]]; then
+                exec python3 -m tools.moe_sboed.v6.decision_region_audit "${_scope_args[@]}"
+            fi
             if [[ "$arg" == "--routing-diagnostic" ]]; then
                 exec python3 -m tools.moe_sboed.v6.routing_diagnostic "${_scope_args[@]}"
             fi
