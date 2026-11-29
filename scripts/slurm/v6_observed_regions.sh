@@ -1,0 +1,16 @@
+#!/bin/bash
+#SBATCH --job-name=v6-regions
+#SBATCH --account=jl3lab
+#SBATCH --partition=batch
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=8G
+#SBATCH --time=02:00:00
+set -euo pipefail
+data_root=${1:?Expected project data root}
+export CONDA_PREFIX="/work/jl3lab/$USER/conda/power_grid" CONDA_DEFAULT_ENV=power_grid
+export PATH="$CONDA_PREFIX/bin:$PATH"
+export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK" OPENBLAS_NUM_THREADS=1
+export PYTHONUNBUFFERED=1
+bash run.sh --config configs/moe_sboed/v6/observed_regions_seed101.yaml \
+    --moe-sboed-v6 --observed-region-audit --data-root "$data_root" --experiments "$data_root/experiments"

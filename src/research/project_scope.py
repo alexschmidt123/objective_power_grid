@@ -38,6 +38,10 @@ def guard(argv):
  if '--moe-sboed-v6' in argv:
   if cfg.get('implementation')!='moe_sboed_v6' or cfg.get('system')!='location_finding':
    raise ValueError('V6 requires its explicit location configuration')
+  if '--observed-region-audit' in argv:
+   if cfg.get('diagnostic')!='observed_regions' or set(cfg.get('checkpoints',{}))!={'moe-sboed','moe-sboed-uniform'}:
+    raise ValueError('Observed-region audit requires the paired diagnostic config')
+   return True
   if value(argv,'--method') not in ('moe-sboed','moe-sboed-uniform','moe-sboed-e1','moe-sboed-e2','moe-sboed-e3','moe-sboed-e4'):
    raise ValueError('Select one independent V6 policy')
   return True

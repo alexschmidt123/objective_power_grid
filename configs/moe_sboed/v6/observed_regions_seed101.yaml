@@ -1,0 +1,25 @@
+implementation: moe_sboed_v6
+system: location_finding
+diagnostic: observed_regions
+# Development-only pilot. All paths relative to the data root.
+training_config: configs/moe_sboed/v6/observed_history_seed101.yaml
+training_config_sha256: 41808c4bf5fc8fbaa52a818644db9aa161460355cacd93ea042e8f81d5eafc56
+bank: experiments/location_finding/moe_sboed_v5_history_20261119/development_validation_bank.npz
+checkpoints:
+  moe-sboed:
+    path: experiments/11272026-1518-observed_history_seed101_T30-moe-sboed/checkpoint.pt
+    sha256: 7ca9933f9b9b7d0465bb6fa25e0c0c4f7899e3595741dd7beead46370580e5a5
+  moe-sboed-uniform:
+    path: experiments/11272026-1522-observed_history_seed101_T30-moe-sboed-uniform/checkpoint.pt
+    sha256: a8ed4cb484f054580aa418442ed7c34fff43a623baccdf6b6ee29924bcdaae95
+seed: 482091
+cases: 24
+stages: [28, 29]
+anchors: 8
+continuation: moe-sboed-uniform
+prior_particles_per_cloud: 262144
+minimum_ess_per_cloud: 32
+outer_draws: 64
+inner_draws: 1024
+bootstrap_draws: 2000
+permutations: 999
