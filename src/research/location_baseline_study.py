@@ -50,19 +50,18 @@ def locked_draws(path, protocol):
     for a in arrays:
         digest.update(a.tobytes())
     if digest.hexdigest() != protocol['view_sha256']:
-        raise ValueError('Locked evaluation truth, noise or contrasts changed')
+        raise ValueError('Locked T15 truth, noise or contrasts changed')
     return arrays, digest.hexdigest()
 
 
 def train(args, cfg):
     root = args.experiments.resolve()
     proto = cfg['research']['journal_protocol']
-    if args.method == 'random' or args.reference_run:
+    if args.method == 'random':
         out = allocate_run(root, args.config.stem, args.horizon, [args.method])
         (out/'models').mkdir()
         save(out/'run_config.json', dict(benchmark=cfg, train_seed=args.seed, methods=[args.method],
-                                         horizon=args.horizon, smoke=False,
-                                         reference_run=str(args.reference_run.resolve()) if args.reference_run else None))
+                                         horizon=args.horizon, smoke=False))
         return out
     options = SimpleNamespace(journal_phase='development', seed=args.seed, eval_seeds=None, T=args.horizon,
                               variant=None, methods=args.method, smoke=False, output=None,
@@ -76,12 +75,6 @@ def native_checkpoint(out, args, cfg):
         raise ValueError('Training receipt does not identify this cell')
     if args.method == 'random':
         return None, {'training_status':'untrained_random_policy', 'training_seconds':0}, None
-    if meta.get('reference_run'):
-        out = Path(meta['reference_run'])
-        src = json.loads((out/'run_config.json').read_text())
-        for key in ('methods', 'train_seed', 'horizon', 'smoke'):
-            if src[key] != meta[key]:
-                raise ValueError(f'Wrong reference checkpoint {key}')
     cp = out/'models'/f'{args.method}.pt'
     rec = json.loads(cp.with_name(f'{args.method}_training.json').read_text())
     if sha(cp) != rec['checkpoint_sha256']:
@@ -161,21 +154,11 @@ def main():
     ap.add_argument('--experiments',type=Path,default=ROOT/'experiments')
     ap.add_argument('--run-dir',type=Path,help='Score an already-trained cell')
     ap.add_argument('--receipt',type=Path,required=True)
-    ap.add_argument('--reference-run', type=Path, help='Score a completed native Fixed run into a fresh output')
     args=ap.parse_args()
-    if args.reference_run and (args.run_dir or args.method != 'fixed'):
-        ap.error('--reference-run requires Fixed and a fresh output')
     cfg=yaml.safe_load(args.config.read_text())
     args.horizon=cfg['experiment']['step_number']
     proto=cfg['research']['journal_protocol']
-    if args.horizon == 30:
-        if args.method not in ('fixed', 'random') or (args.method == 'fixed' and not (args.reference_run or args.run_dir)):
-            raise ValueError('T30 comparison reuses a completed Fixed run or evaluates Random')
-        if sha(args.bank.with_name('routing_uniforms.npy')) != proto['final_evaluation']['uniforms_sha256']:
-            raise ValueError('Original routing uniforms digest mismatch')
-    elif args.horizon != 15 or proto['native_vsoed_profile']['n_incre'] != args.horizon:
-        raise ValueError('Unsupported location training protocol')
-    if args.horizon!=proto['final_evaluation']['noise_prefix']:
+    if args.horizon!=15 or args.horizon!=proto['final_evaluation']['noise_prefix'] or proto['native_vsoed_profile']['n_incre']!=args.horizon:
         raise ValueError('Inconsistent location horizon')
     arrays, digest=locked_draws(args.bank,proto['final_evaluation'])
     if not torch.cuda.is_available():raise RuntimeError('Allocated GPU required')
