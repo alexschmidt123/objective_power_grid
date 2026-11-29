@@ -204,6 +204,10 @@ def train(args, cfg, out):
                 print(json.dumps(row), file=log)
                 if update <= 2 or update % 250 == 0:
                     print(json.dumps(row), flush=True)
+            if not args.smoke and update in settings.get("development_updates", ()):
+                milestone = out / "development" / str(update)
+                milestone.mkdir(parents=True)
+                save_model(milestone, model, manifest, update)
             if update == 1 or update % settings["checkpoint_every"] == 0:
                 save_model(out, model, manifest, update)
                 put_json(out/"status.json", dict(status="running", completed_updates=update))

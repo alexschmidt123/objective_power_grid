@@ -54,6 +54,7 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--bank-dir", type=Path, default=ARCHIVE / "evaluation")
+    parser.add_argument("--development-update", type=int)
     parser.add_argument("--development", action="store_true")
     parser.add_argument("--allow-time-limited", action="store_true")
     parser.add_argument("--preflight", action="store_true")
@@ -67,7 +68,13 @@ def main():
         lock["horizon"], lock["sigma"], [-4, 4]
     ):
         raise ValueError("Canonical horizon, noise and design bounds required")
-    checkpoint = args.run_dir / "checkpoint.pt"
+    milestone = args.development_update
+    output = args.run_dir
+    if milestone is not None:
+        if not args.development or milestone not in cfg["training"].get("development_updates", ()):
+            parser.error("Milestone checkpoints can only be scored on the development bank")
+        output = output / "development" / str(milestone)
+    checkpoint = output / "checkpoint.pt"
     state = torch.load(checkpoint, weights_only=True, map_location="cpu")
     manifest = state["manifest"]
     target = cfg["training"]["updates"]
@@ -76,13 +83,17 @@ def main():
         raise ValueError("Checkpoint does not match the requested training configuration")
     status = json.loads((args.run_dir / "status.json").read_text())
     budget = json.loads((args.run_dir / "budget.json").read_text())
-    update = state["update"]
-    if update != status["completed_updates"] or update != budget["updates"] or status["target_updates"] != target:
+    update = status["completed_updates"]
+    if update != budget["updates"] or status["target_updates"] != target:
         raise ValueError("Inconsistent checkpoint, training status and budget")
     complete = status["status"] == "complete" and update == target
     capped = args.allow_time_limited and status["status"] == "time_limited" and 0 < update < target
     if not (complete or capped):
         raise ValueError("Expected a terminal checkpoint under the requested budget")
+    if state["update"] != (milestone if milestone is not None else update):
+        raise ValueError("Checkpoint update does not match requested evaluation")
+    if milestone is not None and milestone > update:
+        raise ValueError("Milestone beyond final update")
     if args.development:
         bank = args.bank_dir / "development_validation_bank.npz"
         scorer = ARCHIVE / "source/frozen_evaluator.py"
@@ -113,22 +124,22 @@ def main():
     if values.shape != (lock["cases"],) or not np.isfinite(values).all() or np.any(values > ceiling + 1e-9):
         raise ValueError("Invalid full-horizon score vector")
     receipt = dict(method=args.method, seed=cfg["seed"], protocol=lock, ceiling_nats=ceiling,
-                   training_status=status["status"], completed_updates=update, target_updates=target,
+                   training_status="development_milestone" if milestone is not None else status["status"], completed_updates=state["update"], target_updates=target,
                    checkpoint_sha256=sha(checkpoint), eig_nats=values.mean().item(),
                    case_mcse_nats=values.std(ddof=1).item() / math.sqrt(len(values)))
-    destination = args.run_dir / ("development_evaluation.npz" if args.development else "canonical_evaluation.npz")
-    with tempfile.NamedTemporaryFile(dir=args.run_dir, suffix=".npz") as temp:
+    destination = output / ("development_evaluation.npz" if args.development else "canonical_evaluation.npz")
+    with tempfile.NamedTemporaryFile(dir=output, suffix=".npz") as temp:
         np.savez(temp, scores=values, receipt=json.dumps(receipt))
         temp.flush()
         os.link(temp.name, destination)
     print(json.dumps(receipt), flush=True)
-    if cfg.get("architecture") in ("posterior_mixture_moe", "scientific_role_moe", "belief_expert_history", "observed_history_moe", "structured_history_moe", "relative_history_moe"):
+    if milestone is None and cfg.get("architecture") in ("posterior_mixture_moe", "scientific_role_moe", "belief_expert_history", "observed_history_moe", "structured_history_moe", "relative_history_moe"):
         from tools.moe_sboed.v6.belief_timing import record_design_timing
         record_design_timing(args.run_dir, model, LocationFinding(cfg), cfg["horizon"])
-    if cfg.get("architecture") == "posterior_mixture_moe" and not args.development:
+    if cfg.get("architecture") == "posterior_mixture_moe" and (milestone is not None or not args.development):
         from src.research.moe_sboed.v6.posterior_calibration import check
         from src.research.moe_sboed.v6.train import put_json
-        put_json(args.run_dir / "posterior_calibration.json", check(model, LocationFinding(cfg)))
+        put_json(output / "posterior_calibration.json", check(model, LocationFinding(cfg)))
 
 
 if __name__ == "__main__":
