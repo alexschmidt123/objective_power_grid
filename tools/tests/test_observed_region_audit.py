@@ -82,6 +82,26 @@ class AuditTests(unittest.TestCase):
         fusion = q[:2].mean() - q[2]
         torch.testing.assert_close(coverage + selection + fusion, best - q[2])
 
+    def test_defensive_posterior_against_gaussian_solution(self):
+        from tools.moe_sboed.v6.region_posterior import draw_defensive
+        class VectorSensor(LinearSensor):
+            def sample(self, shape, generator):
+                return torch.randn(*shape, 2, generator=generator, dtype=torch.double)
+
+            def propagate(self, theta, state, action):
+                return (theta * action).sum(-1, keepdim=True), None
+
+        bench = VectorSensor()
+        actions = torch.eye(2, dtype=torch.double).repeat(12, 1)
+        obs = (actions @ torch.tensor([1.2, -1.8], dtype=torch.double))[:, None]
+        settings = dict(pilot_particles=1024, pilot_minimum_ess=64, fit_draws=512,
+                        components=4, fit_iterations=6, prior_fraction=.1)
+        posterior, ess = draw_defensive(bench, actions, obs, 8192, 4096, rng(32), settings)
+        self.assertGreater(ess, 200)
+        torch.testing.assert_close(posterior.mean(0), obs[:2, 0]*12/13, atol=.04, rtol=0)
+        torch.testing.assert_close(posterior.var(0), torch.full((2,), 1/13, dtype=torch.double),
+                                   atol=.012, rtol=0)
+
     def test_multistep_continuation_reacts_to_each_branch(self):
         class Feedback(EmptyPolicy):
             horizon = 2

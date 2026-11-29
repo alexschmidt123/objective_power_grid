@@ -20,5 +20,6 @@ case ${V6_AUDIT_ENV:-conda} in
 esac
 export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK" OPENBLAS_NUM_THREADS=1
 export PYTHONUNBUFFERED=1
-bash run.sh --config configs/moe_sboed/v6/observed_regions_seed101.yaml \
+config=${2:-configs/moe_sboed/v6/observed_regions_seed101.yaml}
+bash run.sh --config "$config" \
     --moe-sboed-v6 --observed-region-audit --data-root "$data_root" --experiments "$data_root/experiments"

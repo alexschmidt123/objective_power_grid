@@ -17,6 +17,7 @@ from src.research.moe_sboed.v6.train import put_json, sha
 from src.results.run_directory import allocate_run
 from tools.moe_sboed.v6.observed_regions import branch_values, posterior_draws, readouts, rng, rollout_prefix
 from tools.moe_sboed.v6.region_statistics import report
+from tools.moe_sboed.v6.region_posterior import draw_defensive
 
 
 METHODS = ("moe-sboed", "moe-sboed-uniform")
@@ -110,6 +111,12 @@ def run(args):
                     hostname=platform.node(), threads=torch.get_num_threads())
     put_json(out / "manifest.json", manifest)
     continuation = models[spec["continuation"]]
+    proposal = spec.get("defensive_proposal")
+    def posterior(prefix, observed, draws, generator):
+        common = (bench, prefix[0], observed[0], spec["prior_particles_per_cloud"], draws, generator)
+        if proposal is None:
+            return posterior_draws(*common)
+        return draw_defensive(*common, proposal)
     records = []
     with (out / "prefix_values.jsonl").open("x", buffering=1) as stream:
         for idx in ids:
@@ -126,10 +133,8 @@ def run(args):
                            actions=candidates.tolist(), ess=[], folds=[])
                 for fold in range(2):
                     generator = rng(sub_seed(seed, int(idx), stage, fold))
-                    outer, outer_ess = posterior_draws(bench, prefix[0], observed[0],
-                        spec["prior_particles_per_cloud"], spec["outer_draws"], generator)
-                    inner, inner_ess = posterior_draws(bench, prefix[0], observed[0],
-                        spec["prior_particles_per_cloud"], spec["inner_draws"], generator)
+                    outer, outer_ess = posterior(prefix, observed, spec["outer_draws"], generator)
+                    inner, inner_ess = posterior(prefix, observed, spec["inner_draws"], generator)
                     row["ess"].extend([outer_ess, inner_ess])
                     if min(outer_ess, inner_ess) < spec["minimum_ess_per_cloud"]:
                         row["folds"].append(None)

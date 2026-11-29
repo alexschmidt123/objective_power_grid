@@ -57,6 +57,7 @@ def report(records, spec, methods):
         selection, evaluation = [np.array([r["folds"][k]["mean"] for r in rows]) for k in range(2)]
         half = np.array([r["folds"][1]["half_inner_mean"] for r in rows])
         stage["mean_abs_inner_halving_difference"] = float(np.abs(half - evaluation).mean())
+        stage["mean_abs_independent_fold_difference"] = float(np.abs(selection - evaluation).mean())
         ix = np.arange(len(rows))
         def selection_benefit(s, e):
             # Each history's choice and the common stage-only choice both use
