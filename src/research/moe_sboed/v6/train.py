@@ -96,6 +96,9 @@ def train(args, cfg, out):
                     torch_version=str(torch.__version__), cuda_version=torch.version.cuda,
                     gpu=props.name if props else None, gpu_memory_bytes=props.total_memory if props else None, job_id=os.getenv("SLURM_JOB_ID"),
                     array_task=os.getenv("SLURM_ARRAY_TASK_ID"), node=os.uname().nodename)
+    if cfg.get("architecture") == "scientific_role_moe":
+        manifest.update(loaded_checkpoints=[], belief="16-component Gaussian sum, local EKF",
+                        gradient_clip=settings["gradient_clip"])
     if settings.get("dense_contrasts"):
         manifest["contrast_schedule"] = dict(switch_after_updates=switch_after,
                                              early_blocks=early_blocks, late_blocks=late_blocks)
@@ -156,7 +159,7 @@ def train(args, cfg, out):
                 loss.backward()
                 loss_sum += loss.detach()
             terminal_loss = loss_sum.item()
-            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), ac["gradient_clip"] if shared_ac else math.inf, error_if_nonfinite=True)
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), ac["gradient_clip"] if shared_ac else settings.get("gradient_clip", math.inf), error_if_nonfinite=True)
             if not math.isfinite(terminal_loss):
                 raise FloatingPointError("Nonfinite training objective")
             optimizer.step()

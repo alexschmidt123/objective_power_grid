@@ -51,6 +51,11 @@ class LocationMoE(nn.Module):
 
 def build_policy(method, cfg, benchmark):
     architecture = cfg.get("architecture", "residual_sum")
+    if architecture == "scientific_role_moe":
+        from src.research.moe_sboed.v6.role_belief import ScientificRoleMoE
+        if cfg["training"]["objective"] != "terminal_spce":
+            raise ValueError("Scientific role comparison uses full-horizon sPCE")
+        return ScientificRoleMoE(method, cfg["horizon"], benchmark)
     if architecture == "relative_history_moe":
         from src.research.moe_sboed.v6.relative_history import RelativeHistoryMoE
         if benchmark.name != "location_finding" or benchmark.design_bounds != [-4, 4]:
