@@ -65,7 +65,7 @@ def schedule(base,journal,choice,smoke):
     elif choice=='native-rl':
         native=journal['method_settings']['rl_sboed']
         s.update(capacity=native['rl_native_replay_capacity'],episodes=native['reference_schedule_episodes'],
-                 updates=None,contrasts=native['rl_native_contrasts'],seconds=journal['compute_budget']['seconds'],
+                 updates=None,contrasts=native['rl_native_contrasts'],seconds=journal['compute_budget']['seconds']-journal['compute_budget']['finalization_reserve_seconds'],
                  checkpoint_every=640)
     else:
         raise ValueError('Specify the applicable SAC budget for a training run')
@@ -254,6 +254,16 @@ def main():
         deployed.load_state_dict(state['state'])
         curves,report['evaluation']=evaluation(b,deployed,h,arrays,device,protocol['policy_rng_base'],args.smoke)
         np.save(out/'canonical_curves.npy' if not args.smoke else out/'smoke_curves.npy',curves)
+        if not uniform and not args.smoke:
+            deployed.native.uniform=True
+            forced_inputs=[arrays[0][:64],arrays[1][:64],arrays[2]]
+            forced,report['forced_uniform_first64']=evaluation(
+                b,deployed,h,forced_inputs,device,protocol['policy_rng_base'])
+            np.save(out/'forced_uniform_first64.npy',forced)
+            delta=curves[:64,-1]-forced[:,-1]
+            report['forced_uniform_first64']['learned_minus_forced']=float(delta.mean())
+            report['forced_uniform_first64']['paired_mcse']=float(delta.std(ddof=1)/8)
+            deployed.native.uniform=False
         report['timing']=diagnostics(out,cfg,b,deployed,algo,device,args.smoke)
         report['checkpoint_sha256']=sha(out/'actor.pt')
         report['cpu_seconds_process']=time.process_time()
