@@ -147,11 +147,31 @@ def main():
               '',
               '[ScaleMoE](https://proceedings.mlr.press/v306/ma26an.html) · [RL-sBOED](https://proceedings.mlr.press/v162/blau22a.html) · [DAD](https://proceedings.mlr.press/v139/foster21a.html)']
     jobids=sorted({str(v['manifest']['job']) for v in records.values() if v['manifest']['job']})
+    if not args.smoke:
+        jobids=sorted(set(jobids)|{p.read_text().split()[0] for p in args.receipts.glob('job-*-moe-sboed*')})
     if jobids:
-        account=subprocess.run(['sacct','-P','-j',','.join(jobids),'--format=JobID,State,ElapsedRaw,AllocCPUS,AllocTRES,TotalCPU,MaxRSS,TRESUsageInAve'],
+        fields='JobID,State,ExitCode,ElapsedRaw,AllocCPUS,AllocTRES,TotalCPU,MaxRSS,TRESUsageInAve'
+        account=subprocess.run(['sacct','-P','-j',','.join(jobids),'--format='+fields],
                                capture_output=True,text=True)
         (args.output/'slurm_accounting.tsv').write_text(account.stdout.replace('|','\t'))
-        lines+=['','Slurm accounting is in slurm_accounting.tsv. GPU utilization is available only when the cluster records the corresponding TRES fields.']
+        lines+=['','## Slurm accounting','',
+                '| Job | State | Exit code | Wall seconds | Allocated GPU-hours | Total CPU time |',
+                '|---|---|---|---:|---:|---|']
+        for entry in account.stdout.splitlines()[1:]:
+            items=entry.split('|')
+            if len(items)<9 or items[0] not in jobids:
+                continue
+            allocation=dict(v.split('=',1) for v in items[5].split(',') if '=' in v)
+            gpu_hours=float(items[3] or 0)*int(allocation.get('gres/gpu',0))/3600
+            lines.append(f'| {items[0]} | {items[1]} | {items[2]} | {items[3]} | {gpu_hours:.3f} | {items[6]} |')
+        lines+=['','Peak resident memory and any recorded GPU utilization appear in slurm_accounting.tsv. Training JSON records peak PyTorch allocation in bytes. Allocated GPU-hours include start-up, scoring and diagnostics.']
+    if not args.smoke:
+        lines+=['','## Scope and verification','',
+                'The approved schedule is a maximum of 20,000 SAC optimizer steps with 2,000 training contrasts, 100 episodes per collection, a 100,000-transition warmup, and 64 replay updates per eligible collection of 100 episodes. Replay batches have 4,096 transitions. The four-hour H100 allocation reserves ten minutes for terminal evaluation and diagnostics. Every learned or uniform checkpoint starts from scratch. No training-seed SD can be estimated.',
+                '',
+                'The submission wrapper checks for four successful smoke receipts. Each smoke job runs the 15 unit tests before exercising the trainer. Each cell manifest records its source revision and both frozen evaluation hashes.',
+                '',
+                'For the learned actor, the forced-uniform diagnostic reuses the first 64 primary cases and all contrasts. Its paired difference in statistics.json measures an inference-only routing intervention. The primary control is trained with all actor and critic gates fixed at one quarter.']
     (args.output/'report.md').write_text('\n'.join(lines)+'\n')
     (args.output/'statistics.json').write_text(json.dumps(dict(cells=records,paired=pairs),indent=2,allow_nan=False)+'\n')
 
