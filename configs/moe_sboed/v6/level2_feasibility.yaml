@@ -1,0 +1,19 @@
+diagnostic: level2_feasibility
+benchmark_config: configs/moe_sboed/v6/observed_history_seed101.yaml
+benchmark_sha256: 41808c4bf5fc8fbaa52a818644db9aa161460355cacd93ea042e8f81d5eafc56
+seed: 99137201
+prefix_lengths: [2, 15, 29]
+cases_per_stage: 8
+actions: 8
+outer: 16
+inner: 256
+folds: 2
+prior_counts: [2000, 32768, 262144]
+ess_floor: 32
+defensive: {prior_fraction: 0.10, pilot_particles: 65536, pilot_minimum_ess: 128, fit_draws: 2048, components: 8, fit_iterations: 12}
+region_radius_nats: 0.10
+# Three locked folds of the case index, one per nonterminal stratum (six total).
+audit_indices: [0, 3, 6]
+# Test all candidate region counts descriptively; two medoids for the schedule probe.
+candidate_k: [1, 2, 3]
+probe: {experts: 2, updates: 36, batch: 8, contrasts: 32, aux_interval: 1, lr: 0.001, seed: 101}
