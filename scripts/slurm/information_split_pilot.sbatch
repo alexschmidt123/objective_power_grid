@@ -3,6 +3,7 @@
 #SBATCH --partition=gpu_p
 #SBATCH --account=jl3lab
 #SBATCH --gres=gpu:H100:1
+#SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=48G
 #SBATCH --time=02:00:00
