@@ -1,9 +1,12 @@
 """One prespecified, paired, from-scratch information-split pilot."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import math
 import os
+import platform
+import resource
 from pathlib import Path
 import subprocess
 import time
@@ -20,11 +23,13 @@ from src.research.moe_sboed.v6.train import sha
 from src.results.run_directory import allocate_run
 from tools.moe_sboed.v6.level2_pilot import make_prefix
 
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 ARMS = ("conventional", "information_split")
 
 
 def timer():
-    torch.cuda.synchronize()
+    if DEVICE.type == "cuda":
+        torch.cuda.synchronize()
     return time.perf_counter()
 
 
@@ -41,7 +46,7 @@ def interval(data):
 
 def train(arm, cfg, base, bench, split, out):
     torch.manual_seed(base["seed"])
-    policy = TwoExpertPolicy(base["horizon"]).cuda()
+    policy = TwoExpertPolicy(base["horizon"]).to(DEVICE)
     initial = out / f"{arm}_initial.pt"
     # Paired initialization is verified tensor-by-tensor by the caller.
     torch.save(policy.state_dict(), initial)
@@ -51,12 +56,13 @@ def train(arm, cfg, base, bench, split, out):
     aux_rng = torch.Generator().manual_seed(base["seed"] + 2)
     batch, T = cfg["episodes"], base["horizon"]
     trace = []
-    torch.cuda.reset_peak_memory_stats()
+    if DEVICE.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
     started = timer()
     for update in range(cfg["updates"]):
-        particles = bench.sample((batch, 1 + base["training"]["contrasts"]), data_rng).cuda()
-        noise = torch.randn(batch,T,dtype=torch.double,generator=data_rng).cuda()
-        aux_noise = torch.randn(batch,cfg["aux_outcomes"],dtype=torch.double,generator=aux_rng).cuda()
+        particles = bench.sample((batch, 1 + base["training"]["contrasts"]), data_rng).to(DEVICE)
+        noise = torch.randn(batch,T,dtype=torch.double,generator=data_rng).to(DEVICE)
+        aux_noise = torch.randn(batch,cfg["aux_outcomes"],dtype=torch.double,generator=aux_rng).to(DEVICE)
         stage = update % T
         global_loss, auxiliary = losses(bench, policy, particles, noise, stage,
                                        split if arm == "information_split" else None, aux_noise)
@@ -75,7 +81,8 @@ def train(arm, cfg, base, bench, split, out):
     checkpoint = out / f"{arm}_terminal.pt"
     torch.save(policy.state_dict(), checkpoint)
     np.save(out / f"{arm}_losses.npy", trace)
-    return policy.eval(), dict(seconds=elapsed, peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+    return policy.eval(), dict(seconds=elapsed, peak_gpu_allocated_bytes=torch.cuda.max_memory_allocated() if DEVICE.type == "cuda" else None,
+                               process_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                                parameters=sum(p.numel() for p in policy.parameters()),
                                checkpoint_sha256=sha(checkpoint))
 
@@ -87,15 +94,15 @@ def assess_roles(policies, cfg, bench, split, out, T):
     for stage in cfg["diagnostic_stages"]:
         for i in range(cfg["diagnostic_histories_per_stage"]):
             x,y = make_prefix(bench, stage, gen)
-            x,y = x.cuda(),y.cuda()
+            x,y = x.to(DEVICE),y.to(DEVICE)
             tokens = torch.cat((bench.encode_action(x),y/bench.obs_scale),-1)[None]
-            parts = bench.sample((cfg["diagnostic_particles"],),gen).cuda()
+            parts = bench.sample((cfg["diagnostic_particles"],),gen).to(DEVICE)
             means,_ = bench.propagate(parts[:,None],None,x)
             lw = bench.log_likelihood(y,means).sum(-1)
             p = lw.softmax(-1)
             z = split.labels(bench,parts)
-            ix = torch.multinomial(p.cpu(),cfg["diagnostic_outcomes"],replacement=True,generator=gen)[None].cuda()
-            noise = torch.randn(ix.shape,dtype=torch.double,generator=gen).cuda()
+            ix = torch.multinomial(p.cpu(),cfg["diagnostic_outcomes"],replacement=True,generator=gen)[None].to(DEVICE)
+            noise = torch.randn(ix.shape,dtype=torch.double,generator=gen).to(DEVICE)
             row = dict(stage=stage,case=i,ess=1/p.square().sum().item(),group1_mass=p[z].sum().item())
             for arm,model in policies.items():
                 _,own,gates = model(tokens,T-stage)
@@ -119,13 +126,20 @@ def assess_roles(policies, cfg, bench, split, out, T):
 def evaluate(model, bench, bank, scorer, lock, out, arm):
     truth,noise,contrasts = bank
     actions,obs,_,gates = rollout(bench,model,truth,noise)
-    scores = []
-    for start in range(0,len(truth),16):
+    @torch.inference_mode()
+    def score_batch(start):
         sl = slice(start,start+16)
         records = dict(truth=truth[sl],actions=actions[sl].unbind(1),observations=obs[sl].unbind(1))
         curve,_ = scorer(bench,records,contrasts,lock["chunk"],truth.device)
-        scores.append(curve[:,-1].numpy())
-    values = np.concatenate(scores)
+        return curve[:,-1].numpy()
+
+    starts = range(0,len(truth),16)
+    if DEVICE.type == "cpu":
+        torch.set_num_threads(1)
+        with ThreadPoolExecutor(max_workers=int(os.environ.get("SLURM_CPUS_PER_TASK","1"))) as pool:
+            values = np.concatenate(list(pool.map(score_batch,starts)))
+    else:
+        values = np.concatenate([score_batch(i) for i in starts])
     if values.shape != (lock["cases"],) or not np.isfinite(values).all() or np.max(values)>math.log1p(lock["contrasts"])+1e-9:
         raise ValueError("Frozen evaluator returned invalid values")
     np.savez(out / f"{arm}_canonical.npz",eig_nats=values,gate1=gates[:,:,0].cpu().numpy())
@@ -154,8 +168,11 @@ def main():
             raise ValueError(f"Unexpected canonical evaluation setting {key}")
     out = allocate_run(args.experiments,"information_decomposition_seed101",base["horizon"],ARMS)
     print("OUTPUT",out.resolve(),flush=True)
+    if DEVICE.type == "cpu":
+        torch.set_num_threads(min(16,int(os.environ.get("SLURM_CPUS_PER_TASK","1"))))
     bench = LocationFinding(base)
-    result = dict(config=cfg, base=base, job=os.environ.get("SLURM_JOB_ID"), hardware=torch.cuda.get_device_name(),
+    result = dict(config=cfg, base=base, job=os.environ.get("SLURM_JOB_ID"), hardware=torch.cuda.get_device_name() if DEVICE.type == "cuda" else platform.node(),
+                  device=DEVICE.type, cpu_count=os.environ.get("SLURM_CPUS_PER_TASK"),
                   revision=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
                   eval_lock=lock,training={},canonical={},gates={})
     (out/"config_snapshot.yaml").write_bytes(args.config.read_bytes())
@@ -165,10 +182,10 @@ def main():
     gen = torch.Generator().manual_seed(91751)
     lo,hi = bench.design_bounds
     start = timer()
-    probes = torch.quasirandom.SobolEngine(bench.action_dim,scramble=True,seed=91750).draw(cfg["reference_designs"]).double().cuda()
-    split,explained = PredictivePartition.fit(bench,bench.sample((cfg["prior_fit_particles"],),gen).cuda(),lo+(hi-lo)*probes)
+    probes = torch.quasirandom.SobolEngine(bench.action_dim,scramble=True,seed=91750).draw(cfg["reference_designs"]).double().to(DEVICE)
+    split,explained = PredictivePartition.fit(bench,bench.sample((cfg["prior_fit_particles"],),gen).to(DEVICE),lo+(hi-lo)*probes)
     result["partition_fit_seconds"] = timer()-start
-    check = split.labels(bench,bench.sample((4096,),gen).cuda())
+    check = split.labels(bench,bench.sample((4096,),gen).to(DEVICE))
     result.update(partition_explained_variance=explained,independent_group1_mass=check.double().mean().item())
     torch.save(vars(split),out/"frozen_partition.pt")
     policies = {}
@@ -183,7 +200,7 @@ def main():
     result["diagnostic_seconds"] = timer()-start
     save(out/"progress.json",result)
     with np.load(files["bank_sha256"],allow_pickle=False) as bank:
-        tensors = [torch.tensor(bank[k],device="cuda",dtype=torch.double) for k in ("truth","noise","contrasts")]
+        tensors = [torch.tensor(bank[k],device=DEVICE,dtype=torch.double) for k in ("truth","noise","contrasts")]
     if (len(tensors[0]),len(tensors[2]),tensors[1].shape[1]) != (lock["cases"],lock["contrasts"],base["horizon"]):
         raise ValueError("Unexpected bank dimensions")
     vectors = {}
