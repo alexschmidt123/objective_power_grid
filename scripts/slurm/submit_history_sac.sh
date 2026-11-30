@@ -7,7 +7,7 @@ bank=${3:?original bank directory}
 experiments=${4:?experiment root}
 receipts=${5:?receipt directory}
 for profile in "$schedule15" "$schedule30"; do
-    case "$profile" in v6-envelope|native-rl) ;; *) echo "Unknown SAC schedule: $profile" >&2; exit 2;; esac
+    case "$profile" in v6-envelope) ;; *) echo "Unknown SAC schedule: $profile" >&2; exit 2;; esac
 done
 for h in 15 30; do
     for method in moe-sboed moe-sboed-uniform; do
@@ -21,8 +21,7 @@ ids=()
 for h in 15 30; do
     budget="$schedule15"
     if [[ $h = 30 ]]; then budget="$schedule30"; fi
-    wall=04:30:00
-    if [[ $budget = native-rl ]]; then wall=12:00:00; fi
+    wall=04:00:00
     for method in moe-sboed moe-sboed-uniform; do
         record="$receipts/job-$h-$method"
         if [[ ! -f $record ]]; then

@@ -53,22 +53,17 @@ def verify(config, directory):
                                       policy_rng_base=journal['final_evaluation']['policy_rng_base'])
 
 
-def schedule(base,journal,choice,smoke):
+def schedule(cfg,base,choice,smoke):
     if smoke:
         return dict(batch=4,capacity=512,replay_batch=8,warmup=1,steps=2,
                     episodes=12,updates=6,contrasts=16,seconds=300,checkpoint_every=2)
     s=dict(batch=100,capacity=1000000,replay_batch=4096,warmup=100000,steps=64)
-    if choice=='v6-envelope':
-        v=base['training']
-        s.update(episodes=v['updates']*v['batch_size'],updates=v['updates'],contrasts=v['contrasts'],
-                 seconds=v['limit_seconds'],checkpoint_every=v['checkpoint_every'])
-    elif choice=='native-rl':
-        native=journal['method_settings']['rl_sboed']
-        s.update(capacity=native['rl_native_replay_capacity'],episodes=native['reference_schedule_episodes'],
-                 updates=None,contrasts=native['rl_native_contrasts'],seconds=journal['compute_budget']['seconds']-journal['compute_budget']['finalization_reserve_seconds'],
-                 checkpoint_every=640)
-    else:
-        raise ValueError('Specify the applicable SAC budget for a training run')
+    v=base['training']
+    if choice!=cfg['production_schedule'] or cfg['allocation_seconds']!=v['limit_seconds']:
+        raise ValueError('Production budget differs from the approved V6 envelope')
+    s.update(episodes=v['updates']*v['batch_size'],updates=v['updates'],contrasts=v['contrasts'],
+             seconds=cfg['allocation_seconds']-cfg['terminal_scoring_reserve_seconds'],
+             allocation_seconds=cfg['allocation_seconds'],checkpoint_every=v['checkpoint_every'])
     return s
 
 
@@ -212,12 +207,12 @@ def main():
     for arg in ('config','bank-dir','experiments'):
         ap.add_argument('--'+arg,type=Path,required=True)
     ap.add_argument('--method',choices=('moe-sboed','moe-sboed-uniform'),required=True)
-    ap.add_argument('--schedule',choices=('v6-envelope','native-rl'))
+    ap.add_argument('--schedule',choices=('v6-envelope',))
     ap.add_argument('--smoke',action='store_true')
     ap.add_argument('--receipt',type=Path)
     args=ap.parse_args()
     cfg,base,journal,arrays,protocol=verify(args.config,args.bank_dir)
-    s=schedule(base,journal,args.schedule,args.smoke)
+    s=schedule(cfg,base,args.schedule,args.smoke)
     device=torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     if not args.smoke and device.type!='cuda':
         raise RuntimeError('Full training requires an allocated GPU')
