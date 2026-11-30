@@ -152,6 +152,9 @@ for _scope_arg in "$@"; do
     fi
 done
 for _scope_arg in "${_scope_args[@]}"; do
+    if [[ "$_scope_arg" == "--information-split-study" ]]; then
+        exec python3 -m tools.moe_sboed.v6.information_split_study "${_scope_args[@]}"
+    fi
     if [[ "$_scope_arg" == "--level2-feasibility" ]]; then
         exec python3 -m tools.moe_sboed.v6.level2_pilot "${_scope_args[@]}"
     fi
