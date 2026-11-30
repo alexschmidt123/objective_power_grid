@@ -7,6 +7,6 @@
 #SBATCH --mem=5G
 #SBATCH --time=00:10:00
 set -eo pipefail
-module load PyTorch/2.1.2-foss-2023a
+module load matplotlib/3.7.2-gfbf-2023a
 export OMP_NUM_THREADS=2 MPLBACKEND=Agg
 python3 -m tools.moe_sboed.v6.history_sac_report "$@"
