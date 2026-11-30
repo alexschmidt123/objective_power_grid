@@ -149,18 +149,67 @@ def evaluate(model, bench, bank, scorer, lock, out, arm):
                        mean_entropy_nats=(-(gates * gates.clamp_min(1e-300).log()).sum(-1)).mean().item())
 
 
+def measure_design_time(directory, base):
+    """One CPU thread, prebuilt history for design latency, sequential simulator for episode latency."""
+    if DEVICE.type != "cpu":
+        raise RuntimeError("The CPU timing protocol requires a CPU allocation")
+    torch.set_num_threads(1)
+    T = base["horizon"]
+    bench = LocationFinding(base)
+    gen = torch.Generator().manual_seed(900131)
+    truth = bench.sample((64,),gen)
+    noise = torch.randn(64,T,dtype=torch.double,generator=gen)
+    results = {}
+    with torch.inference_mode():
+        for arm in ARMS:
+            model = TwoExpertPolicy(T).eval()
+            model.load_state_dict(torch.load(directory/f"{arm}_terminal.pt",map_location="cpu"))
+            _,_,tokens,_ = rollout(bench,model,truth,noise)
+            def next_design(h,stage):
+                logits,_,_ = model(h,T-stage)
+                return bench.feasible(logits,[],T)
+            for _ in range(4):
+                next_design(tokens[:1,:T-1],T-1)
+                rollout(bench,model,truth[:1],noise[:1])
+            times = {}
+            for stage in (0,T//2,T-1):
+                history = tokens[:1,:stage].contiguous()
+                samples = []
+                for _ in range(9):
+                    start = time.perf_counter()
+                    for _ in range(50):
+                        next_design(history,stage)
+                    samples.append((time.perf_counter()-start)/50)
+                times[str(stage)] = float(np.median(samples))
+            def episode_time(batch,count):
+                samples = []
+                for _ in range(count):
+                    start = time.perf_counter()
+                    rollout(bench,model,truth[:batch],noise[:batch])
+                    samples.append(time.perf_counter()-start)
+                return float(np.median(samples))
+            results[arm] = dict(design_seconds_by_stage=times,episode_seconds=episode_time(1,30),
+                                episodes_per_second_at_batch_64=64/episode_time(64,15))
+    save(directory/"inference_timing.json",dict(arms=results,cpu_threads=1,hardware=platform.node(),
+                                               job=os.environ.get("SLURM_JOB_ID")))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--information-split-study",action="store_true",required=True)
     parser.add_argument("--config",type=Path,required=True)
     parser.add_argument("--experiments",type=Path,default=Path("experiments"))
     parser.add_argument("--bank-dir",type=Path,default=ARCHIVE/"evaluation")
+    parser.add_argument("--measure-design-time",type=Path,metavar="RUN_DIRECTORY")
     args = parser.parse_args()
     cfg = yaml.safe_load(args.config.read_text())
     basefile = Path(cfg["base"])
     if sha(basefile) != cfg["base_sha256"]:
         raise ValueError("Location configuration differs from frozen base")
     base = yaml.safe_load(basefile.read_text())
+    if args.measure_design_time:
+        measure_design_time(args.measure_design_time,base)
+        return
     lock = json.loads(PROTOCOL.read_text())["evaluation"]
     files = require_originals(args.bank_dir,lock)
     for key in ("cases","contrasts",*files):
