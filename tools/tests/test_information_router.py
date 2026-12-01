@@ -96,6 +96,17 @@ class InformationRoutingTests(unittest.TestCase):
         grad=torch.autograd.grad(posterior_loss(self.n,path),signal,allow_unused=True)[0]
         self.assertIsNone(grad)
 
+    def test_vectorized_update_matches_microbatches(self):
+        import copy
+        for mode in ('spce','variational_ba'):
+            a,b=copy.deepcopy(self.n),copy.deepcopy(self.n)
+            args=(self.truth[:4],self.y[:4],self.v[:4])
+            gradients(a,*args,.3,mode,self.neg[:4],peer_group=2)
+            for i in (0,2):
+                gradients(b,*(v[i:i+2] for v in args),.3,mode,self.neg[i:i+2],scale=.5)
+            for x,y in zip(a.parameters(),b.parameters()):
+                torch.testing.assert_close(x.grad,y.grad,atol=1e-10,rtol=1e-8)
+
     def test_adapter_dimensions_and_directional_derivative(self):
         theta=self.truth[:,None]; action=self.y[:,0,None].expand(-1,-1,2)
         direction=torch.randn_like(theta)

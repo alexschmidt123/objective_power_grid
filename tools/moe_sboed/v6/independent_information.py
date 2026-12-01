@@ -58,17 +58,23 @@ def training_step(net, cfg, base, opts, step, device):
     streams=[torch.Generator(device=device).manual_seed(cfg['seed']+100003*step+o)
              for o in (0,1000000007,2000000011,3000000019)]
     sigma=cfg['router_sigma_start']+(cfg['router_sigma_end']-cfg['router_sigma_start'])*(step-1)/(s['updates']-1)
-    totals=np.zeros(3)
     for op in opts:
         op.zero_grad(set_to_none=True)
+    blocks=[]
     for start in range(0,batch,micro):
         n=min(batch-start,micro)
         theta=net.model.prior((n,),streams[0])
         noise=torch.randn(n,net.horizon,net.model.obs_dim,generator=streams[1],device=device,dtype=torch.float64)
         eps=torch.randn(n,net.horizon,len(net.experts)-1,generator=streams[2],device=device,dtype=torch.float64)
         negatives=net.model.prior((n,s['contrasts']),streams[3]) if cfg['estimator']=='spce' else None
-        result=gradients(net,theta,noise,eps,sigma,cfg['estimator'],negatives,n/batch)
-        totals+=np.array(result[:3])*n/batch
+        blocks.append((theta,noise,eps,negatives))
+    # Preserve the exact draws and 500-episode peer groups while executing
+    # a single vectorized rollout/backward for the 2,000-episode update.
+    theta,noise,eps,negatives=[torch.cat(col) if col[0] is not None else None for col in zip(*blocks)]
+    events=[torch.cuda.Event(enable_timing=True) for _ in range(4)]
+    totals=gradients(net,theta,noise,eps,sigma,cfg['estimator'],negatives,peer_group=micro,timing=events)
+    events[-1].synchronize()
+    phase_seconds=[events[k].elapsed_time(events[k+1])/1000 for k in range(3)]
     norm=torch.nn.utils.clip_grad_norm_(net.parameters(),math.inf,error_if_nonfinite=True)
     expert_norm=[sum(float(p.grad.detach().square().sum()) for p in e.parameters())**.5 for e in net.experts]
     for op in opts:
@@ -77,7 +83,7 @@ def training_step(net, cfg, base, opts, step, device):
             for group in op.param_groups:
                 group['lr']*=s['lr_decay']
     return dict(score=totals[0],prefix_nll=totals[1],router_loss=totals[2],
-                sigma=sigma,gradient_norm=norm.item(),expert_gradient=expert_norm)
+                sigma=sigma,gradient_norm=norm.item(),expert_gradient=expert_norm,phase_seconds=phase_seconds)
 
 
 @torch.no_grad()
@@ -127,12 +133,25 @@ def diagnostics(net,cfg,out,device):
             data[k]=array(torch.stack(v,1))
     np.savez_compressed(out/'specialization.npz',**data)
     gates=data['gates']
+    with torch.no_grad():
+        single=net.initial(1)
+        for i in range(max(1,net.horizon//2)):
+            single=net.observe(single,net.model.token(histories[i][:1],p['observations'][i][:1]))
+        clock()
+        start=clock()
+        for _ in range(25):
+            net.step(single,[x[:1] for x in histories[:net.horizon//2]],net.horizon//2)
+        design_latency=(clock()-start)/25
+        start=clock()
+        for _ in range(3): trajectory(net,truth[:1],noise[:1])
+        episode_latency=(clock()-start)/3
     return dict(heldout_log_density=float(data['log_density'].mean()),
         marginal_90_coverage=float(((data['posterior_pit']>.05)&(data['posterior_pit']<.95)).mean()),
         mean_gate=gates.mean((0,1)).tolist(),same_stage_sd=gates.std(0).mean(0).tolist(),
         per_history_entropy=float(-(gates*np.log(gates)).sum(-1).mean()),
         utilization_entropy=float(-(gates.mean((0,1))*np.log(gates.mean((0,1)))).sum()),
-        mean_credit=data['on_policy_credit'].mean((0,1)).tolist(),query_counts_per_episode=query_counts(net))
+        mean_credit=data['on_policy_credit'].mean((0,1)).tolist(),query_counts_per_episode=query_counts(net),
+        synchronized_single_design_seconds=design_latency,single_episode_with_simulator_seconds=episode_latency)
 
 
 def query_counts(net):
@@ -171,12 +190,13 @@ def main():
         parameters={k:sum(p.numel() for p in module.parameters() if p.requires_grad) for k,module in net.named_children()},
         initial_weights='fresh',prior_training_seconds=args.charged_seconds,profile=args.profile)
     save(out/'manifest.json',manifest)
-    times=[]; tick=clock()
+    times=[]; phase_totals=np.zeros(3); tick=clock()
     for step in range(1,(5 if args.profile else total)+1):
         before=clock()
         if step>1 and before-start+args.charged_seconds+max(times[-5:])+cfg['evaluation_reserve_seconds']>=s['limit_seconds']:
             break
         row=training_step(net,cfg,base,opts,step,device)
+        phase_totals+=row['phase_seconds']
         times.append(clock()-before)
         if step<6 or step%25==0:
             with (out/'learning.jsonl').open('a') as stream:
@@ -200,7 +220,8 @@ def main():
     episodes=updates*s['batch_size']
     result=dict(status='cost_pilot' if args.profile else ('complete' if updates==total else 'time_limited'),
         updates=updates,episodes=episodes,training_seconds=elapsed,allocation_scope_seconds=clock()-start,
-        eval_seconds=scoring,peak_gpu_bytes=torch.cuda.max_memory_allocated(),design_updates=updates,
+        eval_seconds=scoring,training_phase_seconds=dict(zip(('design','posterior','router'),phase_totals)),
+        peak_gpu_bytes=torch.cuda.max_memory_allocated(),design_updates=updates,
         posterior_updates=updates,router_updates=0 if net.uniform else updates,
         simulator_observations=episodes*net.horizon,posterior_labels=episodes*net.horizon,
         query_counts={k:episodes*v for k,v in query_counts(net).items()},

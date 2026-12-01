@@ -45,13 +45,14 @@ def increments(scores):
     return scores.diff(dim=1,prepend=torch.zeros_like(scores[:,:1]))
 
 
-def router_loss(net, records, scores, sigma):
+def router_loss(net, records, scores, sigma, peer_group=None):
     states = torch.stack([r['inputs'].detach() for r in records],1)
     fixed = torch.stack([r['v'].detach() for r in records],1)
     returns = scores[:,-1:]-torch.cat((torch.zeros_like(scores[:,:1]),scores[:,:-1]),1)
     if len(returns)<2 or sigma<=0:
         raise ValueError('Router LOO baseline requires independent peers and positive sigma')
-    baseline = (returns.sum(0,keepdim=True)-returns)/(len(returns)-1)
+    grouped = returns.reshape(-1,peer_group or len(returns),returns.shape[1])
+    baseline = ((grouped.sum(1,keepdim=True)-grouped)/(grouped.shape[1]-1)).reshape_as(returns)
     logp = -.5*((fixed-net.router(states))/sigma).square().sum(-1)
     return -((returns-baseline).detach()*logp).sum(1).mean()
 
@@ -68,22 +69,26 @@ def expert_credit(records, terminal):
     return (d-(d*gates).sum(-1,keepdim=True)).detach()
 
 
-def gradients(net,truth,noise,route_noise,sigma,mode,negatives,scale=1.,diagnose=False):
+def gradients(net,truth,noise,route_noise,sigma,mode,negatives,scale=1.,diagnose=False,peer_group=None,timing=None):
     # Only parameter leaves are frozen. The history-to-posterior and
     # feature-to-gate paths stay in the graph through the full simulation.
     net.belief.requires_grad_(False)
     net.router.requires_grad_(False)
+    if timing is not None: timing[0].record()
     path = trajectory(net,truth,noise,route_noise,sigma)
     scores = prefix_scores(net,path,mode,negatives)
     credit = expert_credit(path['records'],scores[:,-1]) if diagnose else None
     detached = scores.detach()
     (-scores[:,-1].mean()*scale).backward()
+    if timing is not None: timing[1].record()
     net.belief.requires_grad_(True)
     fit = posterior_loss(net,path)
     (fit*scale).backward()
+    if timing is not None: timing[2].record()
     rl = fit.new_zeros(())
     if not net.uniform:
         net.router.requires_grad_(True)
-        rl = router_loss(net,path['records'],detached,sigma)
+        rl = router_loss(net,path['records'],detached,sigma,peer_group)
         (rl*scale).backward()
+    if timing is not None: timing[3].record()
     return detached[:,-1].mean().item(),fit.item(),rl.item(),credit
