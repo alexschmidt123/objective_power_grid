@@ -7,6 +7,7 @@ import subprocess
 
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.stats import t as student_t
 
 
 def caption(h,mode,uniform):
@@ -20,7 +21,7 @@ def read(p):
 def diff(a,b):
     delta=a-b
     mean=delta.mean()
-    half=1.96115*delta.std(ddof=1)/math.sqrt(len(delta))
+    half=student_t.ppf(.975,len(delta)-1)*delta.std(ddof=1)/math.sqrt(len(delta))
     return f'{mean:+.5f} [{mean-half:+.5f}, {mean+half:+.5f}]'
 
 
@@ -96,6 +97,8 @@ def main():
             paired.append(f'- {label}, learned minus inference-only uniform (64 paired cases): '+diff(vectors[i][:64],np.load(forced)[:,-1]))
         if i%2 and i-1 in vectors:
             paired.append(f'- T{h} {mode}, learned minus independently trained uniform: '+diff(vectors[i-1],vectors[i]))
+        if i%4 in (2,3) and i-2 in vectors:
+            paired.append(f'- {label}, BA-trained minus sPCE-trained on the common scorer: '+diff(vectors[i],vectors[i-2]))
     ids={p.stem:p.read_text().strip() for p in folder.glob('*.job')}
     jobs=','.join(v.split(';')[0] for v in ids.values() if v.split(';')[0].isdigit())
     if jobs:
