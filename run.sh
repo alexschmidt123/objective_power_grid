@@ -152,6 +152,9 @@ for _scope_arg in "$@"; do
     fi
 done
 for _scope_arg in "${_scope_args[@]}"; do
+    if [[ "$_scope_arg" == "--independent-information" ]]; then
+        exec python3 -m tools.moe_sboed.v6.independent_information "${_scope_args[@]}"
+    fi
     if [[ "$_scope_arg" == "--history-sac" ]]; then
         exec python3 -m tools.moe_sboed.v6.history_sac_study "${_scope_args[@]}"
     fi
