@@ -17,7 +17,8 @@ from src.research.engine import rollout
 from src.research.location_baseline_study import locked_draws, save, sha
 from src.research.location_evaluation import contrast_scores
 from src.research.moe_sboed.v6.evaluate import PROTOCOL, require_originals
-from src.research.moe_sboed.v6.history_sac import Deployment, HistorySAC, increments, expert_gradients
+from src.research.moe_sboed.v6.history_sac import increments, expert_gradients
+from src.research.moe_sboed.v6.pure_history_sac import policy_types
 from src.research.native_rl_reference import Replay, native_history
 from src.results.run_directory import allocate_run
 
@@ -80,7 +81,8 @@ def transitions(r,h):
 
 def checkpoint(out,p,algo,h,uniform,updates):
     # Inference and analysis checkpoints deliberately exclude replay and optimizer state.
-    for name,payload in [('actor',dict(state=p.state_dict(),horizon=h,uniform=uniform,updates=updates)),
+    for name,payload in [('actor',dict(state=p.state_dict(),horizon=h,uniform=uniform,updates=updates,
+                                             version=p.version if hasattr(p,'version') else 'soft_history_sac_v1')),
                          ('critics',[q.state_dict() for q in algo._qfs])]:
         tmp=out/(name+'.tmp')
         torch.save(payload,tmp)
@@ -222,7 +224,9 @@ def main():
     if args.receipt:
         args.receipt.write_text(str(out.resolve())+'\n')
     (out/'config.yaml').write_bytes(args.config.read_bytes())
-    report=dict(method=args.method,horizon=h,seed=seed,smoke=args.smoke,schedule=s,
+    variant=cfg['version']
+    deployment_type,algorithm_type=policy_types(variant)
+    report=dict(version=variant,method=args.method,horizon=h,seed=seed,smoke=args.smoke,schedule=s,
                 schedule_name=args.schedule,protocol=protocol,job=os.environ.get('SLURM_JOB_ID'),
                 hardware=torch.cuda.get_device_name() if device.type=='cuda' else 'CPU',revision=
                 subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip())
@@ -232,8 +236,8 @@ def main():
         np.random.seed(seed)
         b=LocationFinding(base)
         uniform=args.method.endswith('-uniform')
-        p=Deployment(h,uniform)
-        algo=HistorySAC(p,device)
+        p=deployment_type(h,uniform)
+        algo=algorithm_type(p,device)
         report['actor_parameters']=sum(v.numel() for v in p.parameters())
         report['critic_parameters_each']=[sum(v.numel() for v in q.parameters()) for q in algo._qfs]
         report['trainable_actor_parameters']=sum(v.numel() for v in p.parameters() if v.requires_grad)
@@ -244,7 +248,7 @@ def main():
             raise RuntimeError('Budget expired before any SAC updates')
         p.eval()
         # Score a freshly loaded actor. The rollout has no reference to the critic.
-        deployed=Deployment(h,uniform).eval()
+        deployed=deployment_type(h,uniform).eval()
         state=torch.load(out/'actor.pt',map_location=device,weights_only=True)
         deployed.load_state_dict(state['state'])
         curves,report['evaluation']=evaluation(b,deployed,h,arrays,device,protocol['policy_rng_base'],args.smoke)

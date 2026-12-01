@@ -33,6 +33,9 @@ class HistoryMixture(nn.Module):
             nn.init.zeros_(self.head.weight[2:])
             nn.init.constant_(self.head.bias[2:], math.log(math.sqrt(1/3)))
 
+    def head_input(self, context, mixture):
+        return context + mixture
+
     def components(self, observations, mask, action=None):
         valid = mask.squeeze(-1).bool()
         clean = observations.masked_fill(~valid.unsqueeze(-1),0)
@@ -52,7 +55,8 @@ class HistoryMixture(nn.Module):
         features = torch.stack(features,1)
         gate = (context.new_full((len(context),4),.25) if self.uniform
                 else self.router(context).softmax(-1))
-        out = self.head(context + (features*gate.unsqueeze(-1)).sum(1))
+        mixture = (features * gate.unsqueeze(-1)).sum(1)
+        out = self.head(self.head_input(context, mixture))
         return out,gate,features,torch.stack(attention,1)
 
 
@@ -73,10 +77,12 @@ class Critic(HistoryMixture):
 
 class Deployment(NativeRLPolicy):
     """Inherits native stochastic deployment, including its decision RNG and bounds."""
+    actor_type = Actor
+
     def __init__(self,horizon,uniform):
         nn.Module.__init__(self)
         self.horizon = horizon
-        self.native = Actor(horizon,uniform)
+        self.native = self.actor_type(horizon,uniform)
 
 
 def balance(gate):
@@ -103,9 +109,11 @@ def expert_gradients(net):
 
 class HistorySAC(SAC):
     """Reuse the native optimize_policy, temperature optimizer and target updates."""
+    critic_type = Critic
+
     def __init__(self,policy,device):
         h = policy.horizon
-        critics = [Critic(h,policy.native.uniform) for _ in range(2)]
+        critics = [self.critic_type(h,policy.native.uniform) for _ in range(2)]
         super().__init__(specification(h),policy.native,critics,None,None,
                          gradient_steps_per_itr=64,min_buffer_size=100000,
                          buffer_batch_size=4096,target_update_tau=.001,policy_lr=.0001,
