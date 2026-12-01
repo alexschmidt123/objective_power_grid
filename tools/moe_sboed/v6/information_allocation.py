@@ -16,6 +16,7 @@ def receipt(folder, key):
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('folder',type=Path)
+    ap.add_argument('--record-only',action='store_true')
     args=ap.parse_args()
     folder=args.folder
     with (folder/'production-planning.lock').open('x') as f: f.write('started\n')
@@ -44,6 +45,8 @@ def main():
             costs[j]['production']='eligible' if fit else 'paired_budget_or_profile_gate'
         if fit: eligible.extend(pair)
     (folder/'cost_decision.json').write_text(json.dumps(costs,indent=2)+'\n')
+    if args.record_only:
+        return
     args=['sbatch','--parsable']
     if eligible:
         job=command(*args,'--array='+','.join(map(str,eligible))+'%4',
