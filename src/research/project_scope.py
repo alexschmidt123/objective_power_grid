@@ -42,6 +42,7 @@ def guard(argv):
    if cfg.get('diagnostic')!='observed_regions' or set(cfg.get('checkpoints',{}))!={'moe-sboed','moe-sboed-uniform'}:
     raise ValueError('Observed-region audit requires the paired diagnostic config')
    return True
+  if cfg.get('version')=='dense_history_sac_v1' and '--history-sac' in argv and value(argv,'--method')=='dense-sac':return True
   if value(argv,'--method') not in ('moe-sboed','moe-sboed-uniform','moe-sboed-e1','moe-sboed-e2','moe-sboed-e3','moe-sboed-e4'):
    raise ValueError('Select one independent V6 policy')
   return True

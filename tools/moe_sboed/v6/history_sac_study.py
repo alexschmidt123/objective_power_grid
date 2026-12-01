@@ -208,12 +208,14 @@ def main():
     ap.add_argument('--history-sac',action='store_true',required=True)
     for arg in ('config','bank-dir','experiments'):
         ap.add_argument('--'+arg,type=Path,required=True)
-    ap.add_argument('--method',choices=('moe-sboed','moe-sboed-uniform'),required=True)
+    ap.add_argument('--method',choices=('moe-sboed','moe-sboed-uniform','dense-sac'),required=True)
     ap.add_argument('--schedule',choices=('v6-envelope',))
     ap.add_argument('--smoke',action='store_true')
     ap.add_argument('--receipt',type=Path)
     args=ap.parse_args()
     cfg,base,journal,arrays,protocol=verify(args.config,args.bank_dir)
+    if (args.method=='dense-sac') != (cfg['version']=='dense_history_sac_v1'):
+        raise ValueError('Dense method and configuration must match')
     s=schedule(cfg,base,args.schedule,args.smoke)
     device=torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     if not args.smoke and device.type!='cuda':
@@ -253,7 +255,7 @@ def main():
         deployed.load_state_dict(state['state'])
         curves,report['evaluation']=evaluation(b,deployed,h,arrays,device,protocol['policy_rng_base'],args.smoke)
         np.save(out/'canonical_curves.npy' if not args.smoke else out/'smoke_curves.npy',curves)
-        if not uniform and not args.smoke:
+        if not uniform and not args.smoke and args.method!='dense-sac':
             deployed.native.uniform=True
             forced_inputs=[arrays[0][:64],arrays[1][:64],arrays[2]]
             forced,report['forced_uniform_first64']=evaluation(

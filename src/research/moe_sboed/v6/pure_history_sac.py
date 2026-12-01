@@ -25,6 +25,9 @@ class PureHistorySAC(HistorySAC):
 
 
 def policy_types(version):
+    if version == 'dense_history_sac_v1':
+        from src.research.moe_sboed.v6.dense_history_sac import DenseDeployment,DenseHistorySAC
+        return DenseDeployment,DenseHistorySAC
     if version == 'pure_soft_history_sac_v1':
         return PureDeployment, PureHistorySAC
     if version == 'soft_history_sac_v1':

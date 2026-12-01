@@ -102,6 +102,9 @@ def expert_gradients(net):
     def norm(parameters):
         v = [p.grad.detach().norm().square() for p in parameters if p.grad is not None]
         return torch.stack(v).sum().sqrt().item() if v else 0.
+    if getattr(net,"no_router",False):
+        return dict(dense_path=norm(net.path.parameters()),attention=[norm(net.preference.parameters())],
+                    experts=[],router=0.)
     return dict(experts=[norm(e.parameters()) for e in net.experts],
                 attention=[norm(e.preference.parameters()) for e in net.experts],
                 router=norm(net.router.parameters()))
@@ -138,7 +141,7 @@ class HistorySAC(SAC):
         for i,critic in enumerate(self._qfs):
             pred,gate,*_ = critic.components(obs,mask,act)
             rl = F.mse_loss(pred.flatten(),target)
-            reg = .01*balance(gate) if not critic.uniform else rl.new_zeros(())
+            reg = .01*balance(gate) if not (critic.uniform or getattr(critic,"no_router",False)) else rl.new_zeros(())
             losses.append(rl+reg)
             if self.collect_stats:
                 self.metrics[f'critic{i+1}'] = [rl.item(),reg.item()]
@@ -148,7 +151,7 @@ class HistorySAC(SAC):
         if self.collect_stats:
             self.metrics['critic_gradients'] = [expert_gradients(q) for q in self._qfs]
         rl = super()._actor_objective(d,actions,logp)
-        if self.policy.uniform:
+        if self.policy.uniform or getattr(self.policy,"no_router",False):
             penalty = rl.new_zeros(())
         else:
             # Same current-history batch as native optimize_policy.
