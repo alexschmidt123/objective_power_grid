@@ -1,9 +1,10 @@
 """Fresh staged direct-information training with a fixed episode and GPU ledger."""
-import argparse, hashlib, json, math, os, time
+import argparse, hashlib, json, math, os, random, time
 from pathlib import Path
 import numpy as np
 import torch,yaml
 from src.results.run_directory import allocate_run
+from src.research.moe_sboed.v6.channel_coordination import ChannelPolicy, GaussianLocationChannel, compare_routes
 from src.research.moe_sboed.v6.information_router import LocationModel
 from src.research.moe_sboed.v6.information_training import trajectory,prefix_scores,posterior_loss
 from src.research.moe_sboed.v6.staged_information import StagedInformation
@@ -24,6 +25,9 @@ def phase_at(u,c):
     raise ValueError('Outside schedule')
 
 def setup(net,phase):
+    if isinstance(net,ChannelPolicy):
+        net.configure(phase)
+        return
     net.phase='provisional' if phase=='posterior' else phase
     net.belief.requires_grad_(False);net.router.requires_grad_(False)
     for module in (net.encoder,net.context,net.provisional):module.requires_grad_(phase in ('provisional','joint'))
@@ -48,6 +52,8 @@ def update(net,c,mode,u,opts,device,*,batch=None,micro=None):
     gen=streams(device,c['seed']+100003*u)
     sigma=(c['router_sigma_start']+(c['router_sigma_end']-c['router_sigma_start'])*(index-1)/max(1,c['joint']-1)) if phase=='joint' else 0.
     routing=phase=='joint' and not net.uniform
+    channel = isinstance(net,ChannelPolicy)
+    chosen_stage = random.Random(c['seed']+701023*u).randrange(net.horizon) if routing and channel else None
     blocks=[];score_sum=nll_sum=0.
     def draw(n):
         truth=net.model.prior((n,),gen[0])
@@ -70,7 +76,15 @@ def update(net,c,mode,u,opts,device,*,batch=None,micro=None):
             net.belief.requires_grad_(False)
             path=trajectory(net,theta,noise,eps,sigma)
             scores=prefix_scores(net,path,mode,neg)
-            if routing:
+            if routing and channel:
+                credit = compare_routes(net,path,eps,sigma,chosen_stage,mode,neg)
+                inputs = path['records'][chosen_stage]['inputs'].detach()
+                net.router.requires_grad_(True)
+                mean_logits = net.router(inputs)
+                direction = eps[:,chosen_stage]*credit[:,None]*(net.horizon/sigma)
+                (-(mean_logits*direction).sum()/B).backward()
+                net.router.requires_grad_(False)
+            elif routing:
                 r=path['records'];ss=scores.detach()
                 returns=ss[:,-1:]-torch.cat((torch.zeros_like(ss[:,:1]),ss[:,:-1]),1)
                 blocks.append((torch.stack([row['inputs'].detach() for row in r],1),torch.stack([row['v'].detach() for row in r],1),returns))
@@ -95,7 +109,7 @@ def update(net,c,mode,u,opts,device,*,batch=None,micro=None):
                 theta=torch.cat((theta[len(idx):],latent[idx]))
         fit=posterior_loss(net,dict(tokens=tokens,truth=theta))
         (fit*frac).backward();nll_sum+=float(fit.detach())*frac
-    if routing:
+    if blocks:
         net.router.requires_grad_(True)
         states,fixed,ret=map(torch.cat,zip(*blocks))
         peer=math.gcd(B,500)
@@ -126,7 +140,11 @@ def update(net,c,mode,u,opts,device,*,batch=None,micro=None):
 
 def new(cfg,base,h,uniform,device):
     torch.manual_seed(cfg['seed'])
-    net=StagedInformation(Location(base),h,uniform,cfg).double().to(device)
+    if cfg['architecture']=='channel_coordination':
+        net = ChannelPolicy(GaussianLocationChannel(base),h,uniform,cfg)
+    else:
+        net = StagedInformation(Location(base),h,uniform,cfg)
+    net = net.double().to(device)
     opts={k:torch.optim.Adam(p,lr=cfg['learning_rate'],betas=tuple(cfg['betas'])) for k,p in
           [('design',net.design_parameters()),('posterior',net.belief.parameters()),('router',net.router.parameters())] if k!='router' or not uniform}
     return net,opts
@@ -168,16 +186,43 @@ def count_updates(cfg,h,mode,uniform,completed):
     # Per complete expert trajectory. Empty history uses the single prior rule.
     d=4; nodes=2*d*(1+(h-1)*cfg['components']);future_nodes=2*d*(1+(h-2)*cfg['components'])
     expert_episodes=(n2+n3)*B
-    return dict(posterior_only=n0,provisional=n1,expert_preparation=n2,joint=n3,router_updates=0 if uniform else n3,
+    counts = dict(posterior_only=n0,provisional=n1,expert_preparation=n2,joint=n3,router_updates=0 if uniform else n3,
                 design_updates=n1+n2+n3,posterior_updates=completed,fresh_training_episodes=B*completed,
                 realized_observations=B*completed*h,posterior_prefix_labels=B*completed*h,
                 contrastive_likelihoods=B*(n1+n2+n3)*h*(cfg['contrasts']+1) if mode=='spce' else 0,
                 ba_prefix_scores=B*(n1+n2+n3)*h if mode=='variational_ba' else 0,
                 discrimination_means=expert_episodes*3*nodes,fisher_jacobians=expert_episodes*nodes,
                 prospective_means=expert_episodes*6*future_nodes,prospective_likelihoods=expert_episodes*9*future_nodes)
+    if cfg['architecture']=='channel_coordination':
+        for key in ('discrimination_means','fisher_jacobians','prospective_means','prospective_likelihoods'):
+            del counts[key]
+        counts['history_only_design_updates']=counts.pop('provisional')
+    return counts
 
 def synchronize(device):
     if torch.device(device).type=='cuda':torch.cuda.synchronize()
+
+def channel_bank(base, cfg, directory, horizon):
+    """The standalone run needs only public benchmark code/configuration and frozen draws."""
+    from src.research.location_baseline_study import locked_draws
+    native = yaml.safe_load(Path(cfg['benchmark_lock']).read_text())
+    view = native['research']['journal_protocol']['final_evaluation']
+    lock = base['evaluation']
+    bank = directory/'development_validation_bank.npz'
+    arrays, digest = locked_draws(bank,view)
+    if view['parent_sha256'] != lock['bank_sha256'] or view['scorer_sha256'] != lock['scorer_sha256']:
+        raise ValueError('Benchmark and study locks disagree')
+    if sha(directory/'routing_uniforms.npy') != lock['uniforms_sha256']:
+        raise ValueError('Routing reference hash differs')
+    if horizon==30:
+        with np.load(bank,allow_pickle=False) as source:
+            arrays = [source['truth'],source['noise'][:,:,None],source['contrasts']]
+        digest = lock['bank_sha256']
+    return arrays, dict(cases=lock['cases'], contrasts=lock['contrasts'], horizon=30, sigma=0.5,
+                        chunk=view['contrast_chunk'], bank_sha256=lock['bank_sha256'],
+                        scorer_sha256=lock['scorer_sha256'], uniforms_sha256=lock['uniforms_sha256'],
+                        view_sha256=digest,view_horizon=horizon)
+
 
 def main():
     ap=argparse.ArgumentParser()
@@ -193,7 +238,7 @@ def main():
     uniform=a.method.endswith('uniform');device='cuda'
     if not torch.cuda.is_available():raise RuntimeError('Requires an allocated GPU')
     net,opts=new(cfg,base,a.horizon,uniform,device)
-    folder=allocate_run(a.experiments,'staged_information_'+a.estimator+('_profile' if a.profile else ''),a.horizon,[a.method])
+    folder=allocate_run(a.experiments,a.config.stem+'_'+a.estimator+('_profile' if a.profile else ''),a.horizon,[a.method])
     with a.receipt.open('x') as f:f.write(str(folder)+'\n')
     (folder/'config.yaml').write_bytes(a.config.read_bytes())
     def save(name,obj):(folder/name).write_text(json.dumps(obj,indent=2,allow_nan=False))
@@ -228,12 +273,17 @@ def main():
                 synchronize(device);times.append(time.monotonic()-t)
             durations[key]=times;start_at+=cfg[key]
         save('profile.json',dict(seconds=durations,physical_chunks=physical_chunks,projected_seconds=sum(cfg[k]*max(v[1:]) for k,v in durations.items()),
-                                 peak_allocated=torch.cuda.max_memory_allocated(),wall_seconds=time.monotonic()-start))
+                                 peak_allocated=torch.cuda.max_memory_allocated(),wall_seconds=time.monotonic()-start,
+                                 model_queries=dict(getattr(net,'calls',{}))))
         return
-    max_step=0.;done=0
+    max_step=0.;done=0;training_seconds=None;training_calls=None
     def finish(status):
         save('status.json',dict(status=status,completed_updates=done,wall_seconds=time.monotonic()-start,
-                                 counts=count_updates(cfg,a.horizon,a.estimator,uniform,done)))
+                                 counts=count_updates(cfg,a.horizon,a.estimator,uniform,done),
+                                 offline_seconds=training_seconds if training_seconds is not None else time.monotonic()-start,
+                                 charged_profile_seconds=a.charged_seconds,
+                                 offline_model_queries=training_calls if training_calls is not None else dict(getattr(net,'calls',{})),
+                                 peak_gpu_allocated_bytes=torch.cuda.max_memory_allocated()))
     boundaries=np.cumsum([cfg[k] for k in ('posterior_only','provisional','expert_preparation','joint')])
     for u in range(1,total+1):
         if time.monotonic()-start+a.charged_seconds+max_step+cfg['evaluation_reserve_seconds']>cfg['max_allocation_seconds']:
@@ -249,16 +299,26 @@ def main():
             if a.estimator=='variational_ba' and u in boundaries[:2] and not useful(result,cfg):
                 finish('BA_validation_failed');return
     torch.save(net.state_dict(),folder/'terminal.pt')
-    _,arrays,protocol=locked(dict(cfg,horizon=a.horizon),a.bank_dir)
+    synchronize(device);training_seconds=time.monotonic()-start;training_calls=dict(getattr(net,'calls',{}))
+    if isinstance(net,ChannelPolicy):
+        arrays,protocol=channel_bank(base,cfg,a.bank_dir,a.horizon)
+    else:
+        _,arrays,protocol=locked(dict(cfg,horizon=a.horizon),a.bank_dir)
     truth,noise,bank=[torch.as_tensor(x,device=device) for x in arrays];curves=[];heldout_tokens=[]
+    online_seconds=0.;scorer_seconds=0.
     with torch.inference_mode():
         for i in range(0,len(truth),16):
+            synchronize(device);tick=time.monotonic()
             eps=route_noise(cfg['deployment_seed'],i,16,a.horizon,device)
             path=trajectory(net,truth[i:i+16],noise[i:i+16],eps,cfg['deployment_sigma'])
+            synchronize(device);online_seconds+=time.monotonic()-tick
             if i<cfg['validation_cases']:heldout_tokens.append(path['tokens'].cpu().numpy())
+            tick=time.monotonic()
             curves.append(contrast_scores(net.model.benchmark,path,bank,16384,device)[0].numpy())
+            synchronize(device);scorer_seconds+=time.monotonic()-tick
     x=np.concatenate(curves);np.save(folder/'canonical_curves.npy',x)
     np.savez_compressed(folder/'posterior_audit_cases.npz',tokens=np.concatenate(heldout_tokens),truth=truth[:cfg['validation_cases']].cpu().numpy())
-    save('evaluation.json',dict(eig=float(x[:,-1].mean()),mcse=float(x[:,-1].std(ddof=1)/math.sqrt(len(x))),protocol=protocol))
+    save('evaluation.json',dict(eig=float(x[:,-1].mean()),mcse=float(x[:,-1].std(ddof=1)/math.sqrt(len(x))),protocol=protocol,online_rollout_seconds=online_seconds,
+                                scorer_seconds=scorer_seconds,rollout_batch=16))
     finish('completed')
 if __name__=='__main__':main()
