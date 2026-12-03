@@ -134,6 +134,50 @@ class InformationTests(unittest.TestCase):
         torch.testing.assert_close(response[:,:10], expected[:,ix[0],ix[1]])
         torch.testing.assert_close(response[:,10:14], expected.diagonal(dim1=1,dim2=2))
 
+    def test_query_responses_identify_the_evaluated_designs(self):
+        net = self.net
+        nodes, lw = net.belief.integration(net.initial(2)[1], 0)
+        mu = torch.zeros(2, 4, dtype=nodes.dtype)
+        sd = torch.ones_like(mu)
+        commanded = []
+        original = net.model.query_design
+        def capture(command, history):
+            x = original(command, history)
+            commanded.append(x.flatten(1))
+            return x
+        net.model.query_design = capture
+        response = net.discrimination(nodes, lw, mu, sd, torch.rand(2, 10).to(nodes), [])
+        def expected(coords, utility):
+            return (coords.reshape(2, -1, 2) * (utility/(1+utility)).reshape(2,-1,1)).flatten(1)
+        torch.testing.assert_close(response[:, -6:], expected(commanded.pop(), response[:,18:21]))
+        response = net.sensitivity(nodes, lw.exp(), torch.rand(2, 6).to(nodes), [])
+        torch.testing.assert_close(response[:, -2:], expected(commanded.pop(), response[:,10:14].sum(1)))
+        command = torch.rand(2, 8).to(nodes)
+        response = net.opportunity(nodes, lw, mu, sd, command, [], 0)
+        gains = response[:,:6].reshape(2,2,3) @ nodes.new_tensor([1/6,2/3,1/6])
+        torch.testing.assert_close(response[:, 24:28], expected(commanded[0], gains))
+        torch.testing.assert_close(response[:, 28:], expected(commanded[1], response[:,12:24]))
+        # With no predictive dependence on theta, every added location signal vanishes.
+        net.model.predictions = lambda nodes, x, history: x.new_zeros(len(x), x.shape[1], nodes.shape[1])
+        net.model.score_factors = lambda nodes, x, axes, history: torch.zeros_like(nodes)
+        flat = [net.discrimination(nodes,lw,mu,sd,torch.rand(2,10).to(nodes),[])[:,-6:],
+                net.sensitivity(nodes,lw.exp(),torch.rand(2,6).to(nodes),[])[:,-2:],
+                net.opportunity(nodes,lw,mu,sd,command,[],0)[:,24:]]
+        for value in flat:
+            torch.testing.assert_close(value, torch.zeros_like(value), atol=1e-12, rtol=0)
+        terminal = net.opportunity(nodes, lw, mu, sd, command, [], net.horizon-1)
+        torch.testing.assert_close(terminal, torch.zeros_like(response))
+
+    def test_balanced_stage_coverage(self):
+        for horizon in (1, 3, 15, 30):
+            for groups in (0, 1, 20, 67):
+                for seed in (0, 57, 101):
+                    stages = group_stages(seed, horizon, groups)
+                    self.assertEqual(len(stages), groups)
+                    counts = [stages.count(t) for t in range(horizon)]
+                    self.assertLessEqual(max(counts)-min(counts), 1)
+                    self.assertTrue(all(0 <= t < horizon for t in stages))
+
     def test_training_schedules(self):
         c=self.cfg
         self.assertEqual((c['uniform_updates'],c['joint_updates'],c['batch_size'],c['contrasts'],c['max_allocation_seconds']),
@@ -148,4 +192,8 @@ class InformationTests(unittest.TestCase):
                     r=update(net,c,opts,u,mode,'cpu',4)
                     self.assertTrue(all(math.isfinite(x) for x in r['raw_gradient_norm'].values()))
                     self.assertEqual('router' in r['raw_gradient_norm'],not uniform and u==2)
+                    key = 'terminal_true_particle_mass_above_99pct_fraction'
+                    self.assertEqual(key in r, mode == 'spce')
+                    if mode == 'spce':
+                        self.assertTrue(0 <= r[key] <= 1)
                 self.assertEqual(any(not torch.equal(a,b) for a,b in zip(start,net.router.parameters())),not uniform)

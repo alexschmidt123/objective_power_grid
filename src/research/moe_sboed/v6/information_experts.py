@@ -41,6 +41,12 @@ def upper(x):
     return x[..., idx[0], idx[1]]
 
 
+def located_response(x, utility):
+    """Expose a probe's position in proportion to its nonnegative information response."""
+    weight = utility / (1 + utility)
+    return (x * weight[..., None]).flatten(1)
+
+
 class Expert(nn.Module):
     def __init__(self, context_dim, command_dim, response_dim):
         super().__init__()
@@ -78,8 +84,8 @@ class InformationExperts(nn.Module):
         self.component = nn.Sequential(nn.Linear(2*d + 1, 32), nn.SiLU())
         covariance_width = d*(d+1)//2 if d <= 8 else d
         cmd = (d, d + 3*a, d + a if r == d else r*d + a, 4*a)
-        widths = (32 + 4*d + covariance_width + 1, 21 + 2*d,
-                  r*(r+1)//2 + r + 1 + d, 24)
+        widths = (32 + 4*d + covariance_width + 1, 21 + 2*d + 3*a,
+                  r*(r+1)//2 + r + 1 + d + a, 24 + 14*a)
         self.experts = nn.ModuleList(Expert(ctx, c, n) for c, n in zip(cmd, widths))
         self.follow = nn.Linear(d + 1, a, bias=False)
         self.head = nn.Sequential(nn.Linear(128,32), nn.SiLU(), nn.Linear(32,a))
@@ -125,8 +131,10 @@ class InformationExperts(nn.Module):
             var = ((pred-mean[...,None]).square()*w[:,None]).sum(-1)
             pieces.extend((mean,var))
         # Gaussian pairwise KL averaged over iid cubature draws = Var(mean)/noise variance.
-        pieces.extend((pieces[1]/self.model.noise_variance(history),
-                       (wp[...,None]*nodes).sum(1), (wm[...,None]*nodes).sum(1)))
+        separation = pieces[1]/self.model.noise_variance(history)
+        pieces.extend((separation,
+                       (wp[...,None]*nodes).sum(1), (wm[...,None]*nodes).sum(1),
+                       located_response(x, separation)))
         return torch.cat(pieces,-1)
 
     def sensitivity(self, nodes, weights, cmd, history):
@@ -135,7 +143,8 @@ class InformationExperts(nn.Module):
         full = self.rank == d
         axes = None if full else unit(raw.reshape(len(cmd),self.rank,d))
         direction = unit(raw) if full else axes[:,0]
-        factors = self.model.score_factors(nodes,self.model.query_design(probe,history),axes,history)
+        x = self.model.query_design(probe,history)
+        factors = self.model.score_factors(nodes,x,axes,history)
         self.calls['fisher_node_queries'] += factors.size(0)*factors.size(1)
         fisher = factors.transpose(1,2) @ (weights[...,None]*factors)
         # Fractional reduction of a unit reference covariance in the queried coordinates.
@@ -147,11 +156,12 @@ class InformationExperts(nn.Module):
             torch.zeros(len(cmd),dtype=torch.long,device=cmd.device),self.rank).to(cmd)
         variance_reduction = (bounded @ coord[...,None]).squeeze(-1)
         return torch.cat((upper(bounded),bounded.diagonal(dim1=-2,dim2=-1),
-                          (variance_reduction*coord).sum(-1,keepdim=True),direction),-1)
+                          (variance_reduction*coord).sum(-1,keepdim=True),direction,
+                          located_response(x, bounded.diagonal(dim1=-2,dim2=-1).sum(-1))),-1)
 
     def opportunity(self, nodes, lw, mu, sd, cmd, history, t):
         if t+1 == self.horizon:
-            return cmd.new_zeros(len(cmd),24)
+            return cmd.new_zeros(len(cmd),24 + 14*self.model.design_dim)
         b, a = len(cmd), self.model.design_dim
         first, follow = cmd.reshape(b,4,a).split(2,1)
         x = self.model.query_design(first,history)
@@ -182,7 +192,10 @@ class InformationExperts(nn.Module):
         proxy = .5*torch.log1p(v2/noise)
         self.calls['opportunity_predictions'] += pred.numel()+p2.numel()
         self.calls['opportunity_likelihoods'] += ll.numel()
-        return torch.cat((gain.flatten(1),y.flatten(1),proxy.flatten(1)), -1)
+        scenario_weights = cmd.new_tensor([1/6, 2/3, 1/6])
+        first_utility = (gain * scenario_weights).sum(-1)
+        return torch.cat((gain.flatten(1),y.flatten(1),proxy.flatten(1),
+                          located_response(x, first_utility),located_response(future, proxy)), -1)
 
     def step(self,state,history,t,eps=None,sigma=0.,intervention=None,force_uniform=False):
         tokens,bh = state

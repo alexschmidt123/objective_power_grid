@@ -41,8 +41,14 @@ def new(cfg, base, horizon, uniform, device):
 
 
 def group_stages(seed, horizon, count):
+    """Each group has uniform marginal stage probability, with balanced coverage."""
     rng = random.Random(seed)
-    return [rng.randrange(horizon) for _ in range(count)]
+    if horizon < 1 or count < 0:
+        raise ValueError('Expected positive horizon and nonnegative group count')
+    stages = []
+    while len(stages) < count:
+        stages.extend(rng.sample(range(horizon), min(horizon, count - len(stages))))
+    return stages
 
 
 def update(net,cfg,opts,u,mode,device,micro):
@@ -60,6 +66,8 @@ def update(net,cfg,opts,u,mode,device,micro):
     for opt in opts.values():
         opt.zero_grad(set_to_none=True)
     total = nll = 0.
+    log_saturation = mode == 'spce' and (u <= 5 or u % 25 == 0)
+    saturated = 0
     for i in range(0,batch,micro):
         n=min(micro,batch-i)
         draws=[]
@@ -74,6 +82,10 @@ def update(net,cfg,opts,u,mode,device,micro):
         net.router.requires_grad_(False)
         path=trajectory(net,theta,noise,eps,sigma)
         score=prefix_scores(net,path,mode,neg)[:,-1]
+        if log_saturation:
+            # Under the training contrast set, exp(score) / (L+1) is the
+            # normalized likelihood of the true particle at the terminal stage.
+            saturated += (score.detach() > math.log(.99*(cfg['contrasts']+1))).sum().item()
         if routed:
             sampled=[stages[(i+j)//group] for j in range(n)]
             credit=grouped_credit(net,path,eps,sigma,sampled,mode,neg)
@@ -102,7 +114,10 @@ def update(net,cfg,opts,u,mode,device,micro):
         for opt in opts.values():
             for g in opt.param_groups:
                 g['lr']*=cfg['lr_decay']
-    return dict(update=u,phase=net.phase,spce_or_ba=total,posterior_nll=nll,raw_gradient_norm=norms)
+    row = dict(update=u,phase=net.phase,spce_or_ba=total,posterior_nll=nll,raw_gradient_norm=norms)
+    if log_saturation:
+        row['terminal_true_particle_mass_above_99pct_fraction'] = saturated / batch
+    return row
 
 
 def clock():
@@ -125,7 +140,7 @@ def main():
     net,opts=new(cfg,base,args.horizon,args.uniform,'cuda')
     full=cfg['uniform_updates']+cfg['joint_updates']
     method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
-    folder=allocate_run(args.experiments,'query_fisher_repair_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
+    folder=allocate_run(args.experiments,'probe_coordinates_balanced_stages_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
     with args.receipt.open('x') as f:
         f.write(str(folder)+'\n')
     def save(name,data):
