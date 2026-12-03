@@ -14,6 +14,10 @@ class LocationQueries(GaussianLocationChannel):
     """Static, scalar Gaussian adapter. Probes receive the available history."""
     exchangeable_history = True
 
+    def initial_query_settings(self, belief, rank):
+        from .prior_query_initialization import initialize_queries
+        return initialize_queries(self, belief, rank)
+
     def query_anchor(self, latent_mean):
         """Normalized posterior centroid, invariant to relabeling the sources."""
         lo, hi = self.benchmark.design_bounds
@@ -127,6 +131,20 @@ class InformationExperts(nn.Module):
 
     @torch.no_grad()
     def initialize_information_queries(self, d, a):
+        self.initialization_receipt = {}
+        if hasattr(self.model, 'initial_query_settings'):
+            settings, self.initialization_receipt, costs = self.model.initial_query_settings(self.belief, self.rank)
+            self.calls.update(costs)
+        else:
+            settings = self.default_query_settings(d, a)
+        for expert, setting in zip(self.experts, settings):
+            expert.command.weight.zero_()
+            expert.command.bias.copy_(setting.atanh())
+        # The scenario-dependent posterior-centroid shift operates at initialization.
+        # The linear term learns an additional correction.
+        self.follow.weight.zero_()
+
+    def default_query_settings(self, d, a):
         # A quarter of the normalized half-box is one prior SD in the location task.
         # Use the model anchor at runtime. These are only relative query offsets.
         axis = self.follow.weight.new_zeros(a)
@@ -142,16 +160,10 @@ class InformationExperts(nn.Module):
             axes = torch.empty(self.rank, d, device=axis.device, dtype=axis.dtype)
             nn.init.orthogonal_(axes)
             fisher_axes = .5 * axes.flatten()
-        settings = (directions[0],
+        return (directions[0],
                     torch.cat((directions[1], torch.zeros_like(axis), axis, -axis)),
                     torch.cat((fisher_axes, mixed)),
                     torch.cat((transverse, -transverse, axis, -axis)))
-        for expert, setting in zip(self.experts, settings):
-            expert.command.weight.zero_()
-            expert.command.bias.copy_(setting.atanh())
-        # The scenario-dependent posterior-centroid shift operates at initialization.
-        # The linear term learns an additional correction.
-        self.follow.weight.zero_()
 
     def anchored_commands(self, commands, mu):
         if not hasattr(self.model, 'query_anchor'):

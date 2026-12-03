@@ -209,15 +209,21 @@ class InformationTests(unittest.TestCase):
         context = mu.new_zeros(1,net.experts[0].command.in_features)
         commands = [e.query(context)[0] for e in net.experts]
         planned = net.anchored_commands(commands,mu)
-        anchor = net.model.query_anchor(mu)
-        probes = planned[1][:,4:].reshape(1,3,2)
-        torch.testing.assert_close(probes[:,0],anchor)
-        self.assertTrue(probes[0,1,0] > anchor[0,0] > probes[0,2,0])
-        self.assertTrue((planned[2][:,-2:] > anchor).all())
-        future = planned[3].reshape(1,4,2)
-        self.assertTrue(future[0,0,1] > anchor[0,1] > future[0,1,1])
-        self.assertTrue(future[0,2,0] > anchor[0,0] > future[0,3,0])
+        receipt = net.initialization_receipt
+        # The recorded physical optima must actually reach the command biases.
+        prior_mu = torch.zeros_like(mu)
+        at_prior = net.anchored_commands(commands,prior_mu)
+        candidates = mu.new_tensor(receipt['physical_query_candidates'])
+        for cmd,ids in ((at_prior[1][:,4:],receipt['discrimination_ids']),
+                        (at_prior[2][:,-2:],[receipt['fisher_id']]),
+                        (at_prior[3],receipt['first_ids']+receipt['followup_ids'])):
+            physical = net.model.query_design(cmd.reshape(1,-1,2),[])[0]
+            torch.testing.assert_close(physical,candidates[ids],rtol=1e-6,atol=1e-6)
+        self.assertFalse(torch.allclose(at_prior[1],planned[1]))
         self.assertTrue(all((q.abs()<=1).all() for q in planned))
+        self.assertEqual(net.calls['initial_prediction_queries'],len(candidates)*8)
+        self.assertEqual(net.calls['initial_fisher_node_queries'],len(candidates)*8)
+        self.assertEqual(net.calls['initial_gaussian_likelihood_terms'],len(candidates)*8*9*8)
         # Joint covariance emphasizes the uncertain direction, even at initialization.
         eye = torch.eye(4,dtype=mu.dtype)
         nodes = torch.cat((2*eye,-2*eye))[None] * mu.new_tensor([4.,1.,1.,1.])
@@ -276,6 +282,44 @@ class InformationTests(unittest.TestCase):
                 self.assertAlmostEqual(packet[0,-3].item(),expected,places=10)
                 torch.testing.assert_close(packet[:,:-3],broad[:,:-3])
         self.assertEqual(net.calls['fisher_node_queries'],3*(8+20))
+
+    def test_linear_channel_prior_geometry_and_d_optimality(self):
+        from src.research.moe_sboed.v6.prior_query_initialization import initialize_queries
+        from types import SimpleNamespace
+        n = torch.eye(2,dtype=torch.double)
+        nodes = torch.cat((n,-n))*math.sqrt(2)*n.new_tensor([2,1])
+        belief = SimpleNamespace(prior_nodes=nodes,prior_logw=n.new_full((4,),-math.log(4)))
+        model = SimpleNamespace(design_dim=2,noise_variance=lambda h:1.,
+            query_design=lambda x,h:x, predictions=lambda th,x,h:x@th.transpose(1,2),
+            score_factors=lambda th,x,axes,h:x[:,None].expand_as(th))
+        settings, rec, _ = initialize_queries(model,belief,2)
+        torch.testing.assert_close(settings[0].abs(),n.new_tensor([.5,0]))
+        x = n.new_tensor(rec['physical_query_candidates'])
+        covariance = n.new_tensor([[4.,0],[0,1.]])
+        expected = .5*torch.log1p(((x@covariance)*x).sum(-1))
+        self.assertAlmostEqual(float(expected.max()),rec['best_fisher_proxy_nats'],places=12)
+        self.assertEqual(float(expected[rec['fisher_id']]),float(expected.max()))
+        chosen = rec['discrimination_ids']
+        self.assertEqual(len(set(chosen)),3)
+        from itertools import combinations
+        def volume(ids):
+            m = x[list(ids)]
+            return .5*torch.linalg.slogdet(torch.eye(3,dtype=x.dtype)+m@covariance@m.T).logabsdet
+        reference = max(volume([chosen[0],a,b]) for a,b in combinations(
+            [i for i in range(len(x)) if i!=chosen[0]],2))
+        torch.testing.assert_close(volume(chosen),reference)
+
+    def test_conditional_followup_depends_on_observation(self):
+        from src.research.moe_sboed.v6.prior_query_initialization import two_step_queries
+        # Probe zero identifies the region. Each region has its own informative follow-up.
+        pred = torch.tensor([[-1,-1,1,1],[-1,1,0,0],[0,0,-1,1],[0,0,0,0]],dtype=torch.double)
+        weights = pred.new_full((4,),.25)
+        _,_,immediate,value,_ = two_step_queries(pred,weights,.0025)
+        self.assertAlmostEqual(float(immediate[3]),0.,places=12)
+        self.assertAlmostEqual(float(immediate[0]),math.log(2),places=10)
+        self.assertAlmostEqual(float(value[0]),2*math.log(2),places=10)
+        # Using one follow-up chosen before seeing the first outcome gains only half a bit.
+        self.assertGreater(float(value[0]),1.5*math.log(2)+.3)
 
     def test_terminal_score_and_saturated_derivative(self):
         net = self.net

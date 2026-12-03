@@ -19,7 +19,7 @@ from src.research.moe_sboed.v6.information_training import prefix_scores, trajec
 from tools.moe_sboed.v6.staged_deployment import route_noise
 from tools.moe_sboed.v6.staged_training import channel_bank, development, streams, useful
 
-CONFIG = Path('configs/moe_sboed/v6/predictive_overlap_specialists.yaml')
+CONFIG = Path('configs/moe_sboed/v6/prior_optimized_queries.yaml')
 
 
 def configuration():
@@ -163,20 +163,22 @@ def main():
     ap.add_argument('--charged-seconds',type=int,default=0)
     ap.add_argument('--estimator',choices=('spce','variational_ba'),default='spce')
     args=ap.parse_args()
+    start=clock()
     cfg,base=configuration()
     net,opts=new(cfg,base,args.horizon,args.uniform,'cuda')
+    setup_seconds=clock()-start
     full=cfg['uniform_updates']+cfg['joint_updates']
     method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
-    folder=allocate_run(args.experiments,'predictive_overlap_specialists_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
+    folder=allocate_run(args.experiments,'prior_optimized_queries_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
     with args.receipt.open('x') as f:
         f.write(str(folder)+'\n')
     def save(name,data):
         (folder/name).write_text(json.dumps(data,indent=2,allow_nan=False)+'\n')
     (folder/'config.yaml').write_bytes(CONFIG.read_bytes())
     save('manifest.json',dict(method=method,estimator=args.estimator,horizon=args.horizon,seed=cfg['seed'],
+                              initialization=net.initialization_receipt, setup_seconds=setup_seconds,
                               parameters={n:sum(p.numel() for p in m.parameters()) for n,m in net.named_children()},
                               gpu=torch.cuda.get_device_name(),dtype='float64',prior_allocation_seconds=args.charged_seconds))
-    start=clock()
     if args.profile:
         # Measure complete logical batches through the actual optimizer at each phase.
         timings={}
@@ -198,7 +200,7 @@ def main():
                     for opt in opts.values():
                         opt.zero_grad(set_to_none=True)
             torch.cuda.empty_cache()
-        projection=sum(cfg[p+'_updates']*max(times[1:]) for p,times in timings.items())
+        projection=setup_seconds+sum(cfg[p+'_updates']*max(times[1:]) for p,times in timings.items())
         save('profile.json',dict(seconds=timings,physical_chunks=chunks,projected_seconds=projection,
                                  wall_seconds=clock()-start,model_queries=dict(net.calls),
                                  peak_gpu_bytes=torch.cuda.max_memory_allocated()))
