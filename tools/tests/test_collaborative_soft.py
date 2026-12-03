@@ -136,3 +136,35 @@ class CollaborativeTests(unittest.TestCase):
         self.assertTrue(different_belief)
         with self.assertRaises(ValueError):
             update(a, cfg, oa, 2, 'spce', 'cpu', 8)
+
+    def test_joint_contrast_schedule_counts_and_sampler(self):
+        from tools.moe_sboed.v6.information_experts import direct_likelihood_count, training_contrasts
+        new_cfg, _ = configuration(CONFIG.with_name('collaborative_soft_t30_joint8k.yaml'))
+        old_cfg, _ = configuration(CONFIG)
+        for key in old_cfg.keys() - {'estimators','study_horizons'}:
+            self.assertEqual(new_cfg[key], old_cfg[key])
+        self.assertEqual(training_contrasts(new_cfg, 14000), 2000)
+        self.assertEqual(training_contrasts(new_cfg, 14001), 8000)
+        self.assertEqual(direct_likelihood_count(new_cfg,30,20000), 4_561_200_000_000)
+        self.assertEqual(direct_likelihood_count(old_cfg,30,20000), 2_401_200_000_000)
+        cfg = dict(self.cfg, uniform_updates=1, joint_updates=1, joint_contrasts=16)
+        for uniform in (True,False):
+            net, opts = self.build(uniform=uniform)
+            sizes = []
+            sample = net.model.prior
+            def capture(shape, generator):
+                if len(shape) == 2:
+                    sizes.append(shape[1])
+                return sample(shape,generator)
+            net.model.prior = capture
+            for step,expected in ((1,8),(2,16)):
+                sizes.clear()
+                row = update(net,cfg,opts,step,'spce','cpu',4)
+                self.assertEqual(sizes,[expected]*4)
+                self.assertEqual(row['training_contrasts'],expected)
+            replay = net.calls['router_replay_likelihoods']
+            if uniform:
+                self.assertEqual(replay,0)
+            else:
+                self.assertGreater(replay,0)
+                self.assertEqual(replay%17,0)

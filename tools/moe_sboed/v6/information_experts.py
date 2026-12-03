@@ -98,6 +98,19 @@ def episode_counts(cfg, horizon, updates):
                 observations=(design + broad) * horizon)
 
 
+def training_contrasts(cfg, update):
+    if update > cfg['uniform_updates']:
+        return cfg.get('joint_contrasts', cfg['contrasts'])
+    return cfg['contrasts']
+
+
+def direct_likelihood_count(cfg, horizon, updates):
+    early = min(cfg['uniform_updates'], updates)
+    joint = updates - early
+    particles = early * (cfg['contrasts'] + 1) + joint * (training_contrasts(cfg, updates) + 1)
+    return cfg['batch_size'] * horizon * particles
+
+
 def update(net,cfg,opts,u,mode,device,micro):
     batch = cfg['batch_size']
     broad_weight = cfg.get('posterior_broad_loss_weight', 0.)
@@ -109,6 +122,7 @@ def update(net,cfg,opts,u,mode,device,micro):
     group = min(batch,cfg['credit_group'])
     if micro % group or batch % group:
         raise ValueError('Microbatch boundaries must preserve episode groups')
+    contrasts = training_contrasts(cfg, u) if mode == 'spce' else 0
     joint = u>cfg['uniform_updates']
     net.phase = 'joint' if joint else 'uniform'
     routed = joint and not net.uniform
@@ -132,7 +146,7 @@ def update(net,cfg,opts,u,mode,device,micro):
             theta = net.model.prior((group,),gen[0])
             noise = torch.randn(group,net.horizon,net.model.obs_dim,dtype=theta.dtype,device=device,generator=gen[1])
             eps = torch.randn(group,net.horizon,3,dtype=theta.dtype,device=device,generator=gen[2])
-            neg = net.model.prior((group,cfg['contrasts']),gen[3]) if mode=='spce' else None
+            neg = net.model.prior((group,contrasts),gen[3]) if mode=='spce' else None
             draws.append((theta,noise,eps,neg))
         theta,noise,eps,neg = [torch.cat(v) if v[0] is not None else None for v in zip(*draws)]
         net.belief.requires_grad_(False)
@@ -142,7 +156,7 @@ def update(net,cfg,opts,u,mode,device,micro):
         if log_saturation:
             # Under the training contrast set, exp(score) / (L+1) is the
             # normalized likelihood of the true particle at the terminal stage.
-            saturated += (score.detach() > math.log(.99*(cfg['contrasts']+1))).sum().item()
+            saturated += (score.detach() > math.log(.99*(contrasts+1))).sum().item()
         if routed:
             sampled=[stages[(i+j)//group] for j in range(n)]
             credit=grouped_credit(net,path,eps,sigma,sampled,mode,neg)
@@ -182,6 +196,8 @@ def update(net,cfg,opts,u,mode,device,micro):
     if broad_weight:
         row.update(posterior_on_policy_nll=nll, posterior_broad_nll=broad_nll,
                    posterior_nll=(1-broad_weight)*nll + broad_weight*broad_nll)
+    if mode == 'spce':
+        row['training_contrasts'] = contrasts
     if task_stats is not None:
         row['auxiliary'] = task_stats
     if log_saturation:
@@ -220,6 +236,8 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
             args.uniform = args.method == 'moe-sboed-uniform'
     start=clock()
     cfg,base=configuration(config)
+    if args.horizon not in cfg.get('study_horizons', (15,30)):
+        ap.error(f'Unsupported horizon for {config}')
     if args.estimator not in cfg.get('estimators', ('spce', 'variational_ba')):
         ap.error(f'Unsupported estimator for {config}')
     net,opts=new(cfg,base,args.horizon,args.uniform,'cuda',policy_type)
@@ -289,7 +307,7 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
             (folder/'checkpoint.tmp').replace(folder/'checkpoint.pt')
     offline=clock()-start
     save('training.json',dict(seconds=offline,**episode_counts(cfg,args.horizon,full),
-                             contrastive_likelihoods=full*cfg['batch_size']*args.horizon*(cfg['contrasts']+1) if args.estimator=='spce' else 0,
+                             contrastive_likelihoods=direct_likelihood_count(cfg,args.horizon,full) if args.estimator=='spce' else 0,
                              design_updates=full,posterior_updates=full,router_updates=0 if args.uniform else cfg['joint_updates'],
                              model_queries=dict(net.calls),peak_gpu_bytes=torch.cuda.max_memory_allocated()))
     arrays,protocol=channel_bank(base,cfg,args.bank_dir,args.horizon)

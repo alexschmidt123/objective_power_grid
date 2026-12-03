@@ -24,7 +24,10 @@ root="$HOME/objective_power_grid/experiments"
 bank="$root/_legacy_archive/temp_research_20261115/scratch_runs/moe_hec_v2_icml_20261109/evaluation"
 cfg=configs/moe_sboed/v6/collaborative_soft.yaml
 prior_seconds=0
-if [[ -n ${2:-} ]]; then
+if [[ ${2:-} == --joint8k ]]; then
+    [[ $i == 2 || $i == 3 ]] || exit 2
+    cfg=configs/moe_sboed/v6/collaborative_soft_t30_joint8k.yaml
+elif [[ -n ${2:-} ]]; then
     (( i >= 4 )) || exit 2
     cfg=configs/moe_sboed/v6/collaborative_soft_ba_coverage.yaml
     prior_id=$(cut -d';' -f1 "$2/array.job")
