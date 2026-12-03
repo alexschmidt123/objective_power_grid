@@ -259,6 +259,8 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
         timings={}
         chunks={}
         for phase,u in [('uniform',1),('joint',cfg['uniform_updates']+1)]:
+            if cfg[phase+'_updates'] == 0:
+                continue
             for micro in (2000,1000,500,200,100):
                 try:
                     times=[]
@@ -282,6 +284,8 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
         return
     profile=args.receipt.with_name(args.receipt.name.replace('full-','profile-'))
     chunks=json.loads((Path(profile.read_text().strip())/'profile.json').read_text())['physical_chunks']
+    validation_updates=cfg.get('validation_updates',(1000,6000,cfg['uniform_updates'],full))
+    validation_cfg=dict(cfg, contrasts=cfg.get('validation_spce_contrasts',cfg['contrasts']))
     longest=0.
     for u in range(1,full+1):
         if clock()-start+args.charged_seconds+longest+cfg['evaluation_reserve_seconds']>=cfg['max_allocation_seconds']:
@@ -295,8 +299,8 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
         if u<=5 or u%25==0:
             with (folder/'learning.jsonl').open('a') as f:
                 f.write(json.dumps(row,allow_nan=False)+'\n')
-        if u in (1000,6000,cfg['uniform_updates'],full):
-            result=development(net,cfg,args.estimator)
+        if u in validation_updates:
+            result=development(net,validation_cfg,args.estimator)
             save(f'validation-{u}.json',result)
             if args.estimator=='variational_ba' and not useful(result,cfg):
                 save('status.json',dict(status='BA_validation_failed',completed_updates=u,model_queries=dict(net.calls),

@@ -168,3 +168,23 @@ class CollaborativeTests(unittest.TestCase):
             else:
                 self.assertGreater(replay,0)
                 self.assertEqual(replay%17,0)
+
+    def test_single_phase_learns_router_on_first_update(self):
+        from tools.moe_sboed.v6.information_experts import direct_likelihood_count, training_contrasts
+        cfg, base = configuration(CONFIG.with_name('collaborative_soft_t30_single_phase_8k.yaml'))
+        self.assertEqual((cfg['uniform_updates'], cfg['guided_updates'], cfg['joint_updates']), (0,0,20000))
+        self.assertEqual(cfg['validation_updates'],[1000,6000,14000,20000])
+        self.assertEqual(cfg['validation_spce_contrasts'],2000)
+        self.assertEqual([training_contrasts(cfg,s) for s in (1,14000,20000)],[8000]*3)
+        self.assertEqual(direct_likelihood_count(cfg,30,20000),9_601_200_000_000)
+        small=dict(cfg,batch_size=8,contrasts=16,credit_group=2,auxiliary_prefix_batch=12)
+        for uniform in (False,True):
+            net,opts=new(small,base,4,uniform,'cpu',CollaborativeSoft)
+            before=[p.detach().clone() for p in net.router.parameters()]
+            row=update(net,small,opts,1,'spce','cpu',4)
+            self.assertEqual(row['phase'],'joint')
+            self.assertEqual(row['training_contrasts'],16)
+            changed=any(not torch.equal(a,b) for a,b in zip(before,net.router.parameters()))
+            self.assertEqual(changed, not uniform)
+            self.assertEqual('router' in row['raw_gradient_norm'],not uniform)
+            self.assertEqual(net.calls['router_replay_likelihoods']>0, not uniform)
