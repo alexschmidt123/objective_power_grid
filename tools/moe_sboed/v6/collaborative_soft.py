@@ -61,4 +61,5 @@ if __name__ == '__main__':
     main(CONFIG, CollaborativeSoft, route_flag='--collaborative-soft',
          additional_configs=(CONFIG.with_name('collaborative_soft_ba_coverage.yaml'),
                              CONFIG.with_name('collaborative_soft_t30_joint8k.yaml'),
+                             CONFIG.with_name('collaborative_soft_t15_single_phase_8k.yaml'),
                              CONFIG.with_name('collaborative_soft_t30_single_phase_8k.yaml')))

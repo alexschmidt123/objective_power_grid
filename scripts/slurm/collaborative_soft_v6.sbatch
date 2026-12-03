@@ -28,8 +28,8 @@ if [[ ${2:-} == --joint8k ]]; then
     [[ $i == 2 || $i == 3 ]] || exit 2
     cfg=configs/moe_sboed/v6/collaborative_soft_t30_joint8k.yaml
 elif [[ ${2:-} == --single-phase-8k ]]; then
-    [[ $i == 2 || $i == 3 ]] || exit 2
-    cfg=configs/moe_sboed/v6/collaborative_soft_t30_single_phase_8k.yaml
+    (( i < 4 )) || exit 2
+    cfg="configs/moe_sboed/v6/collaborative_soft_t${h}_single_phase_8k.yaml"
 elif [[ -n ${2:-} ]]; then
     (( i >= 4 )) || exit 2
     cfg=configs/moe_sboed/v6/collaborative_soft_ba_coverage.yaml
