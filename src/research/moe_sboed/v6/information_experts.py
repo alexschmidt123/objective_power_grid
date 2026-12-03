@@ -77,22 +77,28 @@ class EvidenceEncoder(nn.Module):
         return states, states[:, -1].unsqueeze(0)
 
 
-class Expert(nn.Module):
-    def __init__(self, context_dim, command_dim, response_dim):
+class BoundedQuery(nn.Module):
+    def __init__(self, context_dim, command_dim, gain_dim):
         super().__init__()
         self.command = nn.Linear(context_dim, command_dim)
         self.condition = nn.Sequential(nn.Linear(context_dim + command_dim, 32), nn.SiLU(),
-                                      nn.Linear(32, command_dim + 128))
+                                      nn.Linear(32, command_dim + gain_dim))
         nn.init.zeros_(self.condition[-1].weight)
         nn.init.zeros_(self.condition[-1].bias)
-        self.project = nn.Sequential(nn.Linear(response_dim, 128), nn.SiLU(),
-                                     nn.Linear(128, 128), nn.SiLU())
-        self.norm = nn.LayerNorm(128, eps=1e-5, elementwise_affine=False)
+        self.gain_dim = gain_dim
 
     def query(self, context):
         base = self.command(context).tanh()
-        delta, gain = self.condition(torch.cat((context, base), -1)).split((base.size(-1), 128), -1)
+        delta, gain = self.condition(torch.cat((context, base), -1)).split((base.size(-1), self.gain_dim), -1)
         return base + .25 * delta.tanh() * (1 - base.abs()), 1 + .5 * gain.tanh()
+
+
+class Expert(BoundedQuery):
+    def __init__(self, context_dim, command_dim, response_dim):
+        super().__init__(context_dim, command_dim, 128)
+        self.project = nn.Sequential(nn.Linear(response_dim, 128), nn.SiLU(),
+                                     nn.Linear(128, 128), nn.SiLU())
+        self.norm = nn.LayerNorm(128, eps=1e-5, elementwise_affine=False)
 
     def forward(self, response, gain):
         return self.norm(self.project(response.asinh()) * gain)
@@ -118,7 +124,7 @@ class InformationExperts(nn.Module):
         cmd = (d, d + 3*a, d + a if r == d else r*d + a, 4*a)
         widths = (32 + 4*d + covariance_width + 1, 24 + 2*d + 3*a,
                   r*(r+1)//2 + r + 2 + d + a, 24 + 14*a)
-        self.experts = nn.ModuleList(Expert(ctx, c, n) for c, n in zip(cmd, widths))
+        self.build_experts(ctx, cmd, widths)
         self.follow = nn.Linear(d + 1, a, bias=False)
         self.initialize_information_queries(d, a)
         self.head = nn.Sequential(nn.Linear(128,32), nn.SiLU(), nn.Linear(32,a))
@@ -129,6 +135,19 @@ class InformationExperts(nn.Module):
         self.register_buffer('basis', basis / basis.norm(dim=0))
         self.router.requires_grad_(False)
 
+    def build_experts(self, ctx, commands, widths):
+        self.experts = nn.ModuleList(Expert(ctx, c, n) for c, n in zip(commands, widths))
+
+    @property
+    def query_modules(self):
+        return self.experts
+
+    def encode_responses(self, responses, gains, context, summary):
+        return torch.stack([e(v, g) for e, v, g in zip(self.experts, responses, gains)], 1)
+
+    def fuse(self, features, gates):
+        return (features * gates[..., None]).sum(1)
+
     @torch.no_grad()
     def initialize_information_queries(self, d, a):
         self.initialization_receipt = {}
@@ -137,7 +156,7 @@ class InformationExperts(nn.Module):
             self.calls.update(costs)
         else:
             settings = self.default_query_settings(d, a)
-        for expert, setting in zip(self.experts, settings):
+        for expert, setting in zip(self.query_modules, settings):
             expert.command.weight.zero_()
             expert.command.bias.copy_(setting.atanh())
         # The scenario-dependent posterior-centroid shift operates at initialization.
@@ -152,7 +171,7 @@ class InformationExperts(nn.Module):
         transverse = axis.roll(1)
         mixed = torch.ones_like(axis) * (.25 / math.sqrt(a))
         directions = []
-        for expert in self.experts[:3]:
+        for _ in range(3):
             direction = torch.randn(d, device=axis.device, dtype=axis.dtype)
             directions.append(.5 * direction / direction.norm().clamp_min(1e-8))
         fisher_axes = directions[2]
@@ -314,14 +333,14 @@ class InformationExperts(nn.Module):
         components = self.belief.parameters_at(bh) if t else (mu.new_zeros(len(mu),1),mu[:,None],sd[:,None])
         summary = torch.cat((mu,sd),-1)
         queries = [expert.query(torch.cat((reader(context,tokens),summary),-1))
-                   for reader,expert in zip(self.readers,self.experts)]
+                   for reader,expert in zip(self.readers,self.query_modules)]
         cmd,gains = zip(*queries)
         cmd = self.anchored_commands(cmd, mu)
         responses = (self.geometry(nodes,w,mu,sd,components,cmd[0]),
                      self.discrimination(nodes,lw,mu,sd,cmd[1],history),
                      self.sensitivity(nodes,w,cmd[2],history),
                      self.opportunity(nodes,lw,mu,sd,cmd[3],history,t))
-        features = torch.stack([e(v,g) for e,v,g in zip(self.experts,responses,gains)],1)
+        features = self.encode_responses(responses, gains, context, summary)
         inputs = torch.cat((features.flatten(1),context,summary),-1)
         gates = bh.new_full((len(bh),4),.25)
         if self.phase=='joint' and not self.uniform and not force_uniform:
@@ -330,7 +349,7 @@ class InformationExperts(nn.Module):
             gates = ((self.router(inputs)+sigma*eps) @ self.basis.T).softmax(-1)
         if intervention is not None:
             gates = intervention(gates)
-        action = self.model.feasible(self.head((features*gates[...,None]).sum(1)),history)
+        action = self.model.feasible(self.head(self.fuse(features, gates)),history)
         return action,dict(inputs=inputs,g=gates,features=features,responses=responses)
 
     def design_parameters(self):

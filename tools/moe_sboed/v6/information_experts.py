@@ -22,17 +22,17 @@ from tools.moe_sboed.v6.staged_training import channel_bank, development, stream
 CONFIG = Path('configs/moe_sboed/v6/prior_optimized_queries.yaml')
 
 
-def configuration():
-    cfg = yaml.safe_load(CONFIG.read_text())
+def configuration(config=CONFIG):
+    cfg = yaml.safe_load(config.read_text())
     for key in ('training','benchmark'):
         if hashlib.sha256(Path(cfg[key+'_lock']).read_bytes()).hexdigest() != cfg[key+'_lock_sha256']:
             raise ValueError('Benchmark or schedule lock changed')
     return cfg, yaml.safe_load(Path(cfg['training_lock']).read_text())
 
 
-def new(cfg, base, horizon, uniform, device):
+def new(cfg, base, horizon, uniform, device, policy_type=InformationExperts):
     torch.manual_seed(cfg['seed'])
-    net = InformationExperts(LocationQueries(base),horizon,uniform,cfg).double().to(device)
+    net = policy_type(LocationQueries(base),horizon,uniform,cfg).double().to(device)
     groups = dict(design=net.design_parameters(), posterior=list(net.belief.parameters()))
     if not uniform:
         groups['router'] = list(net.router.parameters())
@@ -152,10 +152,16 @@ def clock():
     return time.monotonic()
 
 
-def main():
+def main(config=CONFIG, policy_type=InformationExperts):
     ap=argparse.ArgumentParser()
     ap.add_argument('--horizon',choices=(15,30),type=int,required=True)
-    ap.add_argument('--uniform',action='store_true')
+    routing = ap.add_mutually_exclusive_group()
+    routing.add_argument('--uniform', action='store_true')
+    if policy_type is not InformationExperts:
+        ap.add_argument('--routing-specialization', action='store_true', help=argparse.SUPPRESS)
+        ap.add_argument('--moe-sboed-v6', action='store_true', help=argparse.SUPPRESS)
+        ap.add_argument('--config', type=Path, default=config)
+        routing.add_argument('--method', choices=('moe-sboed', 'moe-sboed-uniform'))
     ap.add_argument('--profile',action='store_true')
     ap.add_argument('--receipt',type=Path,required=True)
     ap.add_argument('--experiments',type=Path,required=True)
@@ -163,18 +169,23 @@ def main():
     ap.add_argument('--charged-seconds',type=int,default=0)
     ap.add_argument('--estimator',choices=('spce','variational_ba'),default='spce')
     args=ap.parse_args()
+    if policy_type is not InformationExperts:
+        if args.config.resolve() != config.resolve():
+            ap.error('Select the routing_specialization.yaml configuration for this policy')
+        if args.method is not None:
+            args.uniform = args.method == 'moe-sboed-uniform'
     start=clock()
-    cfg,base=configuration()
-    net,opts=new(cfg,base,args.horizon,args.uniform,'cuda')
+    cfg,base=configuration(config)
+    net,opts=new(cfg,base,args.horizon,args.uniform,'cuda',policy_type)
     setup_seconds=clock()-start
     full=cfg['uniform_updates']+cfg['joint_updates']
     method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
-    folder=allocate_run(args.experiments,'prior_optimized_queries_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
+    folder=allocate_run(args.experiments,config.stem+'_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
     with args.receipt.open('x') as f:
         f.write(str(folder)+'\n')
     def save(name,data):
         (folder/name).write_text(json.dumps(data,indent=2,allow_nan=False)+'\n')
-    (folder/'config.yaml').write_bytes(CONFIG.read_bytes())
+    (folder/'config.yaml').write_bytes(config.read_bytes())
     save('manifest.json',dict(method=method,estimator=args.estimator,horizon=args.horizon,seed=cfg['seed'],
                               initialization=net.initialization_receipt, setup_seconds=setup_seconds,
                               parameters={n:sum(p.numel() for p in m.parameters()) for n,m in net.named_children()},
