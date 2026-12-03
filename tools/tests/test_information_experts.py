@@ -1,5 +1,6 @@
 import math
 import unittest
+from types import SimpleNamespace
 
 import torch
 from torch import nn
@@ -7,7 +8,8 @@ from torch import nn
 from src.research.moe_sboed.v6.channel_coordination import compare_routes
 from src.research.moe_sboed.v6.information_experts import grouped_credit
 from src.research.moe_sboed.v6.information_training import trajectory,prefix_scores
-from tools.moe_sboed.v6.information_experts import configuration,new,update,group_stages
+from tools.moe_sboed.v6.information_experts import (
+    configuration,new,update,group_stages,posterior_loss,terminal_design_score)
 from tools.moe_sboed.v6.staged_deployment import route_noise
 
 
@@ -177,6 +179,76 @@ class InformationTests(unittest.TestCase):
                     counts = [stages.count(t) for t in range(horizon)]
                     self.assertLessEqual(max(counts)-min(counts), 1)
                     self.assertTrue(all(0 <= t < horizon for t in stages))
+
+    def test_belief_accumulates_the_complete_static_history(self):
+        net = self.net
+        tokens = torch.randn(4,30,3,dtype=torch.double,requires_grad=True)
+        sequence, _ = net.belief.encoder(tokens)
+        state = net.initial(4)
+        for t in range(30):
+            state = net.observe(state,tokens[:,t])
+            torch.testing.assert_close(sequence[:,t],state[1])
+        shuffled,_ = net.belief.encoder(tokens[:,torch.randperm(30)])
+        torch.testing.assert_close(sequence[:,-1],shuffled[:,-1],rtol=1e-12,atol=1e-12)
+        self.assertTrue(torch.allclose(sequence[:,-1,-1].expm1(),tokens.new_full((4,),30)))
+        theta = torch.randn(4,4,dtype=torch.double,requires_grad=True)
+        terminal = net.belief.log_density(sequence[:,-1],theta).sum()
+        sensitivity = torch.autograd.grad(terminal,tokens)[0].abs().sum(-1)
+        self.assertTrue((sensitivity>0).all())
+        fit = posterior_loss(net,dict(tokens=tokens,truth=theta))
+        ll = net.belief.log_density(sequence,theta[:,None])
+        weights = torch.arange(1,31,dtype=tokens.dtype)/465
+        torch.testing.assert_close(fit,-(ll*weights).sum(1).mean())
+        fit.backward()
+        self.assertIsNone(tokens.grad)
+        self.assertIsNone(theta.grad)
+
+    def test_specialist_queries_at_initialization(self):
+        net = self.net
+        mu = torch.tensor([[1.,-1.,1.,-1.]],dtype=torch.double)
+        context = mu.new_zeros(1,net.experts[0].command.in_features)
+        commands = [e.query(context)[0] for e in net.experts]
+        planned = net.anchored_commands(commands,mu)
+        anchor = net.model.query_anchor(mu)
+        probes = planned[1][:,4:].reshape(1,3,2)
+        torch.testing.assert_close(probes[:,0],anchor)
+        self.assertTrue(probes[0,1,0] > anchor[0,0] > probes[0,2,0])
+        self.assertTrue((planned[2][:,-2:] > anchor).all())
+        future = planned[3].reshape(1,4,2)
+        self.assertTrue(future[0,0,1] > anchor[0,1] > future[0,1,1])
+        self.assertTrue(future[0,2,0] > anchor[0,0] > future[0,3,0])
+        self.assertTrue(all((q.abs()<=1).all() for q in planned))
+        # Joint covariance emphasizes the uncertain direction, even at initialization.
+        eye = torch.eye(4,dtype=mu.dtype)
+        nodes = torch.cat((2*eye,-2*eye))[None] * mu.new_tensor([4.,1.,1.,1.])
+        weights = mu.new_full((1,8),1/8)
+        sd = mu.new_tensor([[4.,1.,1.,1.]])
+        center = torch.zeros_like(mu)
+        parts = (mu.new_zeros(1,1),center[:,None],sd[:,None])
+        response = net.geometry(nodes,weights,center,sd,parts,torch.ones_like(mu))
+        direction = response[:,40:44]
+        self.assertGreater(direction[0,0].item(),10*direction[0,1].item())
+
+    def test_terminal_score_and_saturated_derivative(self):
+        net = self.net
+        truth = torch.randn(4,4,dtype=torch.double)
+        neg = torch.randn(4,7,4,dtype=torch.double)
+        path = trajectory(net,truth,torch.randn(4,3,1,dtype=torch.double),
+                          torch.randn(4,3,3,dtype=torch.double),.15)
+        old = prefix_scores(net,path,'spce',neg)[:,-1]
+        stable = terminal_design_score(net,path,'spce',neg)
+        torch.testing.assert_close(stable,old)
+        for param in (net.head[0].weight,net.experts[2].command.weight):
+            g,h = [torch.autograd.grad(s.sum(),param,retain_graph=True)[0] for s in (old,stable)]
+            torch.testing.assert_close(g,h,rtol=1e-8,atol=1e-10)
+        # A two-likelihood example with true log likelihood 55, negative 0.
+        x = torch.tensor([[55.]],dtype=torch.double,requires_grad=True)
+        fake = SimpleNamespace(model=SimpleNamespace(mean=lambda theta,design: theta*design,
+            benchmark=SimpleNamespace(log_likelihood=lambda y,mean:mean.squeeze(-1))))
+        p = dict(truth=torch.ones_like(x),actions=[x],observations=[x.detach()])
+        val = terminal_design_score(fake,p,'spce',torch.zeros(1,1,1,dtype=x.dtype))
+        grad = torch.autograd.grad(val.sum(),x)[0]
+        torch.testing.assert_close(grad,torch.sigmoid(-x.detach()),rtol=1e-12,atol=0)
 
     def test_training_schedules(self):
         c=self.cfg

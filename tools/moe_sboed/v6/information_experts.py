@@ -10,15 +10,16 @@ from pathlib import Path
 import numpy as np
 import torch
 import yaml
+from torch.utils.checkpoint import checkpoint
 
 from src.results.run_directory import allocate_run
 from src.research.location_evaluation import contrast_scores
 from src.research.moe_sboed.v6.information_experts import InformationExperts, LocationQueries, grouped_credit
-from src.research.moe_sboed.v6.information_training import posterior_loss, prefix_scores, trajectory
+from src.research.moe_sboed.v6.information_training import prefix_scores, trajectory
 from tools.moe_sboed.v6.staged_deployment import route_noise
 from tools.moe_sboed.v6.staged_training import channel_bank, development, streams, useful
 
-CONFIG = Path('configs/moe_sboed/v6/query_fisher_repair.yaml')
+CONFIG = Path('configs/moe_sboed/v6/evidence_specialists.yaml')
 
 
 def configuration():
@@ -51,6 +52,32 @@ def group_stages(seed, horizon, count):
     return stages
 
 
+def terminal_design_score(net, path, mode, negatives):
+    if mode == 'variational_ba':
+        return prefix_scores(net, path, mode)[:, -1]
+    if mode != 'spce' or negatives is None or negatives.size(1) == 0:
+        raise ValueError('Terminal sPCE requires prior contrasts')
+    particles = torch.cat((path['truth'][:, None], negatives), 1)
+    def relative_likelihood(x, y):
+        means = net.model.mean(particles, x[:, None])
+        ll = net.model.benchmark.log_likelihood(y[:, None], means)
+        return ll[:, 1:] - ll[:, :1]
+    relative = 0.
+    for x, y in zip(path['actions'], path['observations']):
+        relative = relative + checkpoint(relative_likelihood, x, y, use_reentrant=False)
+    log_odds = relative.logsumexp(-1)
+    return math.log(particles.size(1)) - torch.logaddexp(torch.zeros_like(log_odds), log_odds)
+
+
+def posterior_loss(net, path):
+    # The deterministic prefix weights sum to one and do not depend on theta or y.
+    # Every prefix still receives a proper conditional log-density objective.
+    states, _ = net.belief.encoder(path['tokens'].detach())
+    nll = -net.belief.log_density(states, path['truth'].detach()[:,None])
+    steps = torch.arange(1, nll.shape[1]+1, device=nll.device, dtype=nll.dtype)
+    return ((steps/steps.sum())*nll).sum(-1).mean()
+
+
 def update(net,cfg,opts,u,mode,device,micro):
     batch = cfg['batch_size']
     group = min(batch,cfg['credit_group'])
@@ -81,7 +108,7 @@ def update(net,cfg,opts,u,mode,device,micro):
         net.belief.requires_grad_(False)
         net.router.requires_grad_(False)
         path=trajectory(net,theta,noise,eps,sigma)
-        score=prefix_scores(net,path,mode,neg)[:,-1]
+        score=terminal_design_score(net,path,mode,neg)
         if log_saturation:
             # Under the training contrast set, exp(score) / (L+1) is the
             # normalized likelihood of the true particle at the terminal stage.
@@ -140,7 +167,7 @@ def main():
     net,opts=new(cfg,base,args.horizon,args.uniform,'cuda')
     full=cfg['uniform_updates']+cfg['joint_updates']
     method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
-    folder=allocate_run(args.experiments,'probe_coordinates_balanced_stages_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
+    folder=allocate_run(args.experiments,'evidence_specialists_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
     with args.receipt.open('x') as f:
         f.write(str(folder)+'\n')
     def save(name,data):

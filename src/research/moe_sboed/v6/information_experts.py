@@ -12,6 +12,14 @@ from .staged_information import CubatureBelief
 
 class LocationQueries(GaussianLocationChannel):
     """Static, scalar Gaussian adapter. Probes receive the available history."""
+    exchangeable_history = True
+
+    def query_anchor(self, latent_mean):
+        """Normalized posterior centroid, invariant to relabeling the sources."""
+        lo, hi = self.benchmark.design_bounds
+        centroid = latent_mean.unflatten(-1, (-1, self.design_dim)).mean(-2)
+        return ((2*centroid-lo-hi)/(hi-lo)).clamp(-1,1)
+
     def query_design(self, command, history):
         # Commander outputs are normalized physical coordinates, already in [-1,1].
         lo, hi = self.benchmark.design_bounds
@@ -47,6 +55,24 @@ def located_response(x, utility):
     return (x * weight[..., None]).flatten(1)
 
 
+class EvidenceEncoder(nn.Module):
+    """Prefix sums of learned observation features for static, independent observations."""
+    def __init__(self, token_dim, hidden_size):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.token = nn.Sequential(nn.Linear(token_dim, hidden_size), nn.SiLU(),
+                                   nn.Linear(hidden_size, hidden_size-1))
+
+    def forward(self, tokens, hidden=None):
+        batch, steps = tokens.shape[:2]
+        previous = tokens.new_zeros(batch, self.hidden_size) if hidden is None else hidden[0]
+        count = previous[:, -1:].expm1()
+        counts = count + torch.arange(1, steps+1, device=tokens.device, dtype=tokens.dtype)
+        sums = self.token(tokens).cumsum(1) + (previous[:, :-1]*count.clamp_min(1).sqrt())[:, None]
+        states = torch.cat((sums / counts.sqrt()[...,None], counts.log1p()[...,None]), -1)
+        return states, states[:, -1].unsqueeze(0)
+
+
 class Expert(nn.Module):
     def __init__(self, context_dim, command_dim, response_dim):
         super().__init__()
@@ -78,6 +104,8 @@ class InformationExperts(nn.Module):
         self.encoder = nn.Sequential(nn.Linear(a + model.obs_dim, 256), nn.ReLU(), nn.Linear(256, w))
         self.readers = nn.ModuleList(HistoryExpert(w) for _ in range(4))
         self.belief = CubatureBelief(model, cfg['posterior_width'], cfg['components'])
+        if getattr(model, 'exchangeable_history', False):
+            self.belief.encoder = EvidenceEncoder(a + model.obs_dim, cfg['posterior_width'])
         r = self.rank = d if d <= 8 else 4
         ctx = w + 1 + 2*d
         # E1 also encodes the unordered weighted Gaussian component set.
@@ -88,6 +116,7 @@ class InformationExperts(nn.Module):
                   r*(r+1)//2 + r + 1 + d + a, 24 + 14*a)
         self.experts = nn.ModuleList(Expert(ctx, c, n) for c, n in zip(cmd, widths))
         self.follow = nn.Linear(d + 1, a, bias=False)
+        self.initialize_information_queries(d, a)
         self.head = nn.Sequential(nn.Linear(128,32), nn.SiLU(), nn.Linear(32,a))
         self.router = nn.Sequential(nn.Linear(512 + ctx,64), nn.SiLU(), nn.Linear(64,3))
         nn.init.zeros_(self.router[-1].weight)
@@ -95,6 +124,47 @@ class InformationExperts(nn.Module):
         basis = torch.tensor([[1,1,1],[-1,1,1],[0,-2,1],[0,0,-3]], dtype=torch.float64)
         self.register_buffer('basis', basis / basis.norm(dim=0))
         self.router.requires_grad_(False)
+
+    @torch.no_grad()
+    def initialize_information_queries(self, d, a):
+        # A quarter of the normalized half-box is one prior SD in the location task.
+        # Use the model anchor at runtime. These are only relative query offsets.
+        axis = self.follow.weight.new_zeros(a)
+        axis[0] = .25
+        transverse = axis.roll(1)
+        mixed = torch.ones_like(axis) * (.25 / math.sqrt(a))
+        directions = []
+        for expert in self.experts[:3]:
+            direction = torch.randn(d, device=axis.device, dtype=axis.dtype)
+            directions.append(.5 * direction / direction.norm().clamp_min(1e-8))
+        fisher_axes = directions[2]
+        if self.rank != d:
+            axes = torch.empty(self.rank, d, device=axis.device, dtype=axis.dtype)
+            nn.init.orthogonal_(axes)
+            fisher_axes = .5 * axes.flatten()
+        settings = (directions[0],
+                    torch.cat((directions[1], torch.zeros_like(axis), axis, -axis)),
+                    torch.cat((fisher_axes, mixed)),
+                    torch.cat((transverse, -transverse, axis, -axis)))
+        for expert, setting in zip(self.experts, settings):
+            expert.command.weight.zero_()
+            expert.command.bias.copy_(setting.atanh())
+        # The scenario-dependent posterior-centroid shift operates at initialization.
+        # The linear term learns an additional correction.
+        self.follow.weight.zero_()
+
+    def anchored_commands(self, commands, mu):
+        if not hasattr(self.model, 'query_anchor'):
+            return commands
+        anchor = self.model.query_anchor(mu)
+        a = self.model.design_dim
+        result = [commands[0]]
+        for command, n in zip(commands[1:], (3,1,4)):
+            prefix, probes = command.split((command.shape[-1]-n*a,n*a), -1)
+            relative = probes.reshape(len(mu),n,a)
+            centered = relative + (1-relative.abs())*anchor[:,None]
+            result.append(torch.cat((prefix,centered.flatten(1)),-1))
+        return result
 
     def initial(self, batch):
         ref = self.head[0].weight
@@ -107,8 +177,11 @@ class InformationExperts(nn.Module):
 
     def geometry(self, nodes, weights, mu, sd, components, cmd):
         logprob, centers, scales = components
-        direction = unit(cmd)
         centered = nodes - mu[:,None]
+        probe = unit(cmd)
+        projection = (centered * probe[:,None]).sum(-1)
+        covariance_direction = (weights[...,None] * centered * projection[...,None]).sum(1)
+        direction = unit(covariance_direction + .01*probe)
         coord = (centered * direction[:,None]).sum(-1)
         attention = (logprob + (((centers - mu[:,None]) / sd[:,None]) * direction[:,None]).sum(-1)).softmax(-1)
         embed = self.component(torch.cat((centers, scales.log(), logprob.exp()[...,None]), -1))
@@ -177,7 +250,10 @@ class InformationExperts(nn.Module):
         gain = discrete_kl(post,lw[:,None,None])
         new_mean = post.exp() @ nodes[:,None]
         delta = (new_mean-mu[:,None,None])/sd[:,None,None]
-        shift = self.follow(torch.cat((delta, (y-mean[...,None])[...,None]),-1)).tanh()
+        shift = self.follow(torch.cat((delta, (y-mean[...,None])[...,None]),-1))
+        if hasattr(self.model, 'query_anchor'):
+            shift = shift + self.model.query_anchor(new_mean) - self.model.query_anchor(mu)[:,None,None]
+        shift = shift.tanh()
         # Each of two initial probes, three possible observations and two adaptive
         # follow-ups has its own response. No discrete latent-node selection.
         base = follow[:,None,None]
@@ -210,6 +286,7 @@ class InformationExperts(nn.Module):
         queries = [expert.query(torch.cat((reader(context,tokens),summary),-1))
                    for reader,expert in zip(self.readers,self.experts)]
         cmd,gains = zip(*queries)
+        cmd = self.anchored_commands(cmd, mu)
         responses = (self.geometry(nodes,w,mu,sd,components,cmd[0]),
                      self.discrimination(nodes,lw,mu,sd,cmd[1],history),
                      self.sensitivity(nodes,w,cmd[2],history),
