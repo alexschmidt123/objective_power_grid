@@ -229,6 +229,54 @@ class InformationTests(unittest.TestCase):
         direction = response[:,40:44]
         self.assertGreater(direction[0,0].item(),10*direction[0,1].item())
 
+    def test_discrimination_sees_cross_probe_dependence_before_training(self):
+        net = self.net
+        nodes = torch.eye(4,dtype=torch.double)[None]
+        lw = nodes.new_full((1,4),-math.log(4))
+        mu = nodes.mean(1)
+        sd = nodes.std(1,unbiased=False)
+        command = nodes.new_zeros(1,10)
+        a = nodes.new_tensor([-1,-1,1,1])
+        b = nodes.new_tensor([-1,1,-1,1])
+        def response(second):
+            net.model.predictions = lambda n,x,h: torch.stack((a,second,b))[None]
+            return net.discrimination(nodes,lw,mu,sd,command,[])
+        duplicate = response(a)
+        independent = response(b)
+        reversed_probe = response(-a)
+        coefficient = 1/(1+net.model.noise_variance([]))
+        for packet,expected in ((duplicate,coefficient),(independent,0),(reversed_probe,-coefficient)):
+            self.assertAlmostEqual(packet[0,-9].item(),expected,places=12)
+            torch.testing.assert_close(packet[:,:-9],duplicate[:,:-9])
+            torch.testing.assert_close(packet[:,-6:],duplicate[:,-6:])
+        self.assertEqual(net.calls['discrimination_predictions'],36)
+        gain = nodes.new_ones(1,128)
+        self.assertFalse(torch.allclose(net.experts[1](duplicate,gain),
+                                       net.experts[1](independent,gain)))
+
+    def test_sensitivity_tracks_remaining_variance_for_equal_likelihood_slopes(self):
+        net = self.net
+        for d in (4,10):
+            # Constant linear likelihood score, with unit Fisher in direction e_1.
+            net.model.latent_dim = d
+            net.rank = min(d,4)
+            eye = torch.eye(d,dtype=torch.double)
+            def factors(nodes,design,axes,history):
+                g = eye[0].expand_as(nodes)
+                return g if axes is None else g @ axes.transpose(-1,-2)
+            net.model.score_factors = factors
+            raw = eye[0] if d==4 else eye[:4].flatten()
+            command = torch.cat((raw,eye.new_zeros(2)))[None]
+            weights = eye.new_full((1,2*d),1/(2*d))
+            def query(scale):
+                nodes = (torch.cat((eye,-eye))*math.sqrt(d)*scale)[None]
+                return net.sensitivity(nodes,weights,command,[])
+            broad, tight, collapsed = [query(scale) for scale in (1.,.1,0.)]
+            for packet,expected in ((broad,.5),(tight,.01/1.01),(collapsed,0)):
+                self.assertAlmostEqual(packet[0,-3].item(),expected,places=10)
+                torch.testing.assert_close(packet[:,:-3],broad[:,:-3])
+        self.assertEqual(net.calls['fisher_node_queries'],3*(8+20))
+
     def test_terminal_score_and_saturated_derivative(self):
         net = self.net
         truth = torch.randn(4,4,dtype=torch.double)

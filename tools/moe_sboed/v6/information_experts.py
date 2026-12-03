@@ -19,7 +19,7 @@ from src.research.moe_sboed.v6.information_training import prefix_scores, trajec
 from tools.moe_sboed.v6.staged_deployment import route_noise
 from tools.moe_sboed.v6.staged_training import channel_bank, development, streams, useful
 
-CONFIG = Path('configs/moe_sboed/v6/evidence_specialists.yaml')
+CONFIG = Path('configs/moe_sboed/v6/predictive_overlap_specialists.yaml')
 
 
 def configuration():
@@ -167,7 +167,7 @@ def main():
     net,opts=new(cfg,base,args.horizon,args.uniform,'cuda')
     full=cfg['uniform_updates']+cfg['joint_updates']
     method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
-    folder=allocate_run(args.experiments,'evidence_specialists_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
+    folder=allocate_run(args.experiments,'predictive_overlap_specialists_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
     with args.receipt.open('x') as f:
         f.write(str(folder)+'\n')
     def save(name,data):

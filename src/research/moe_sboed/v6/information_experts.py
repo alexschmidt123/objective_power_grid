@@ -112,8 +112,8 @@ class InformationExperts(nn.Module):
         self.component = nn.Sequential(nn.Linear(2*d + 1, 32), nn.SiLU())
         covariance_width = d*(d+1)//2 if d <= 8 else d
         cmd = (d, d + 3*a, d + a if r == d else r*d + a, 4*a)
-        widths = (32 + 4*d + covariance_width + 1, 21 + 2*d + 3*a,
-                  r*(r+1)//2 + r + 1 + d + a, 24 + 14*a)
+        widths = (32 + 4*d + covariance_width + 1, 24 + 2*d + 3*a,
+                  r*(r+1)//2 + r + 2 + d + a, 24 + 14*a)
         self.experts = nn.ModuleList(Expert(ctx, c, n) for c, n in zip(cmd, widths))
         self.follow = nn.Linear(d + 1, a, bias=False)
         self.initialize_information_queries(d, a)
@@ -204,9 +204,16 @@ class InformationExperts(nn.Module):
             var = ((pred-mean[...,None]).square()*w[:,None]).sum(-1)
             pieces.extend((mean,var))
         # Gaussian pairwise KL averaged over iid cubature draws = Var(mean)/noise variance.
-        separation = pieces[1]/self.model.noise_variance(history)
+        noise = self.model.noise_variance(history)
+        separation = pieces[1]/noise
+        # Correlation of hypothetical observations with independent observation noise.
+        # Reuse predictions at the same cubature nodes across all three probes.
+        standardized = (pred-pieces[0][...,None]) / (pieces[1]+noise).sqrt()[...,None]
+        overlap = (standardized * lw.exp()[:,None]) @ standardized.transpose(1,2)
+        pairs = torch.triu_indices(3,3,offset=1,device=pred.device)
         pieces.extend((separation,
                        (wp[...,None]*nodes).sum(1), (wm[...,None]*nodes).sum(1),
+                       overlap[:,pairs[0],pairs[1]],
                        located_response(x, separation)))
         return torch.cat(pieces,-1)
 
@@ -228,8 +235,19 @@ class InformationExperts(nn.Module):
         coord = direction if full else torch.nn.functional.one_hot(
             torch.zeros(len(cmd),dtype=torch.long,device=cmd.device),self.rank).to(cmd)
         variance_reduction = (bounded @ coord[...,None]).squeeze(-1)
+        # Compare directional Fisher sensitivity to the remaining posterior spread
+        # along the same physical direction. The projected case reuses its first row.
+        projection = (nodes * direction[:,None]).sum(-1)
+        centered = projection - (projection*weights).sum(-1,keepdim=True)
+        spread = (weights*centered.square()).sum(-1,keepdim=True)
+        score = (factors * coord[:,None]).sum(-1)
+        directional_fisher = (weights*score.square()).sum(-1,keepdim=True)
+        product = spread * directional_fisher
+        norm_fourth = direction.square().sum(-1,keepdim=True).square()
+        remaining_sensitivity = product / (norm_fourth + product + 1e-12)
         return torch.cat((upper(bounded),bounded.diagonal(dim1=-2,dim2=-1),
                           (variance_reduction*coord).sum(-1,keepdim=True),direction,
+                          remaining_sensitivity,
                           located_response(x, bounded.diagonal(dim1=-2,dim2=-1).sum(-1))),-1)
 
     def opportunity(self, nodes, lw, mu, sd, cmd, history, t):
