@@ -92,6 +92,10 @@ def update(net,cfg,opts,u,mode,device,micro):
     gen = streams(device,cfg['seed']+100003*u)
     for opt in opts.values():
         opt.zero_grad(set_to_none=True)
+    task_update = None
+    if cfg.get('architecture') == 'collaborative_soft_v6':
+        from tools.moe_sboed.v6.collaborative_soft import TaskUpdate
+        task_update = TaskUpdate(net, cfg, u)
     total = nll = 0.
     log_saturation = mode == 'spce' and (u <= 5 or u % 25 == 0)
     saturated = 0
@@ -124,12 +128,15 @@ def update(net,cfg,opts,u,mode,device,micro):
             direction=eps[rows,index]*credit[:,None]*(net.horizon/sigma)
             (-(mean*direction.detach()).sum()/batch).backward()
             net.router.requires_grad_(False)
+        if task_update is not None:
+            task_update.accumulate(path, i)
         (-score.sum()/batch).backward()
         total+=score.detach().sum().item()/batch
         net.belief.requires_grad_(True)
         fit=posterior_loss(net,path)
         (fit*n/batch).backward()
         nll+=fit.detach().item()*n/batch
+    task_stats = task_update.apply() if task_update is not None else None
     norms={}
     for name,opt in opts.items():
         if name=='router' and not routed:
@@ -142,6 +149,8 @@ def update(net,cfg,opts,u,mode,device,micro):
             for g in opt.param_groups:
                 g['lr']*=cfg['lr_decay']
     row = dict(update=u,phase=net.phase,spce_or_ba=total,posterior_nll=nll,raw_gradient_norm=norms)
+    if task_stats is not None:
+        row['auxiliary'] = task_stats
     if log_saturation:
         row['terminal_true_particle_mass_above_99pct_fraction'] = saturated / batch
     return row
@@ -152,13 +161,13 @@ def clock():
     return time.monotonic()
 
 
-def main(config=CONFIG, policy_type=InformationExperts):
+def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-specialization'):
     ap=argparse.ArgumentParser()
     ap.add_argument('--horizon',choices=(15,30),type=int,required=True)
     routing = ap.add_mutually_exclusive_group()
     routing.add_argument('--uniform', action='store_true')
     if policy_type is not InformationExperts:
-        ap.add_argument('--routing-specialization', action='store_true', help=argparse.SUPPRESS)
+        ap.add_argument(route_flag, action='store_true', help=argparse.SUPPRESS)
         ap.add_argument('--moe-sboed-v6', action='store_true', help=argparse.SUPPRESS)
         ap.add_argument('--config', type=Path, default=config)
         routing.add_argument('--method', choices=('moe-sboed', 'moe-sboed-uniform'))
@@ -171,7 +180,7 @@ def main(config=CONFIG, policy_type=InformationExperts):
     args=ap.parse_args()
     if policy_type is not InformationExperts:
         if args.config.resolve() != config.resolve():
-            ap.error('Select the routing_specialization.yaml configuration for this policy')
+            ap.error(f'Select {config} for this policy')
         if args.method is not None:
             args.uniform = args.method == 'moe-sboed-uniform'
     start=clock()

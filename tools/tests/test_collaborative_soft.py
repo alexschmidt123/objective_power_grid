@@ -1,0 +1,104 @@
+import unittest
+import torch
+
+from src.research.moe_sboed.v6.information_experts import grouped_credit
+from src.research.moe_sboed.v6.information_training import trajectory
+from src.research.moe_sboed.v6.channel_coordination import compare_routes
+from tools.moe_sboed.v6.collaborative_soft import CONFIG, CollaborativeSoft
+from tools.moe_sboed.v6.information_experts import configuration, new, update
+
+
+class CollaborativeTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(1)
+        self.cfg, self.base = configuration(CONFIG)
+        self.cfg.update(batch_size=8, credit_group=2, contrasts=8, auxiliary_prefix_batch=12)
+
+    def build(self, horizon=4, uniform=False):
+        return new(self.cfg, self.base, horizon, uniform, 'cpu', CollaborativeSoft)
+
+    def path(self, net, n=6):
+        theta = torch.randn(n,4,dtype=torch.double)
+        noise = torch.randn(n,net.horizon,1,dtype=torch.double)
+        eps = torch.randn(n,net.horizon,3,dtype=torch.double)
+        return trajectory(net,theta,noise,eps,.3), eps
+
+    def test_initialization_and_weighted_slots(self):
+        net, _ = self.build()
+        fixed, opts = self.build(uniform=True)
+        self.assertNotIn('router', opts)
+        for key, value in net.state_dict().items():
+            self.assertTrue(torch.equal(value, fixed.state_dict()[key]), key)
+        self.assertTrue(all(not torch.equal(e[0].weight, f[0].weight)
+                            for j,e in enumerate(net.experts) for f in net.experts[:j]))
+        captured = []
+        hook = net.head.register_forward_pre_hook(lambda module, args: captured.append(args[0]))
+        path, _ = self.path(net)
+        hook.remove()
+        for rec, fused in zip(path['records'], captured):
+            torch.testing.assert_close(fused,(rec['g'][...,None]*rec['features']).flatten(1))
+            self.assertEqual(fused.shape[-1],256)
+            self.assertTrue((rec['g']>0).all())
+        _, row = fixed.step(fixed.initial(3),[],0)
+        self.assertTrue((row['g']==.25).all())
+
+    def test_supervision_formulas_and_private_gradients(self):
+        net,_ = self.build()
+        path,_ = self.path(net)
+        rows=torch.arange(4)
+        stages=torch.arange(4)
+        coarse,dis,fine,planning = net.task_targets(path,rows,stages,.9)
+        targets = (coarse,dis,fine,planning)
+        self.assertTrue(all(not x.requires_grad for x in targets))
+        torch.testing.assert_close(coarse.sum(1),torch.ones(4,dtype=torch.double))
+        swapped=dict(path,truth=path['truth'].reshape(-1,2,2).flip(1).flatten(1))
+        swapped_targets=net.task_targets(swapped,rows,stages,.9)
+        torch.testing.assert_close(coarse,swapped_targets[0])
+        torch.testing.assert_close(fine,swapped_targets[2])
+        for row,t in zip(rows.tolist(),stages.tolist()):
+            ll=net.hypotheses.new_zeros(16)
+            for x,y in zip(path['actions'][:t],path['observations'][:t]):
+                ll+=net.model.log_channel(net.hypotheses,x[row],y[row])
+            torch.testing.assert_close(dis[row],((ll[::2]-ll[1::2])/max(t,1)/10).clamp(-5,5))
+            values=net.belief.log_density(path['belief_states'][row],path['truth'][row])
+            gains=values.diff(prepend=net.model.log_prior(path['truth'][row:row+1]))
+            expected=sum(.9**(s-t)*gains[s] for s in range(t,net.horizon))/10
+            torch.testing.assert_close(planning[row,0],expected)
+        losses=net.auxiliary_losses(path,rows,stages,.9)
+        for k in range(4):
+            grads=torch.autograd.grad(losses[k],tuple(net.experts.parameters()),retain_graph=True)
+            for j in range(4):
+                self.assertEqual(any(g.abs().max()>0 for g in grads[4*j:4*j+4]), j==k)
+        losses.sum().backward()
+        for module in (net.encoder,net.belief,net.router,net.head):
+            self.assertTrue(all(p.grad is None for p in module.parameters()))
+
+    def test_score_credit_matches_scalar_suffix_replay(self):
+        net,_ = self.build()
+        path,eps=self.path(net)
+        stages=[0,3,1,2,1,0]
+        for mode in ('spce','variational_ba'):
+            contrasts=torch.randn(6,8,4,dtype=torch.double) if mode=='spce' else None
+            credit=grouped_credit(net,path,eps,.3,stages,mode,contrasts)
+            by_stage=[compare_routes(net,path,eps,.3,t,mode,contrasts) for t in range(4)]
+            torch.testing.assert_close(credit,torch.stack([by_stage[t][i] for i,t in enumerate(stages)]))
+            self.assertGreater(credit.abs().max().item(),0.)
+
+    def test_both_horizons_modes_and_microbatch_invariance(self):
+        for h in (15,30):
+            for mode in ('spce','variational_ba'):
+                for uniform in (False,True):
+                    with self.subTest(horizon=h,estimator=mode,uniform=uniform):
+                        net,opts=self.build(h,uniform)
+                        cfg=dict(self.cfg,uniform_updates=0,joint_updates=1)
+                        row=update(net,cfg,opts,1,mode,'cpu',4)
+                        self.assertEqual(net.calls['auxiliary_hypothesis_likelihoods'],12*(h-1)*16)
+                        self.assertEqual(row['auxiliary']['prefixes'],12)
+                        self.assertEqual('router' in row['raw_gradient_norm'],not uniform)
+                        self.assertTrue(all(torch.isfinite(torch.tensor(g)) for g in row['raw_gradient_norm'].values()))
+        a,oa=self.build()
+        b,ob=self.build()
+        update(a,self.cfg,oa,1,'spce','cpu',2)
+        update(b,self.cfg,ob,1,'spce','cpu',8)
+        for k,p in a.state_dict().items():
+            torch.testing.assert_close(p,b.state_dict()[k],rtol=1e-8,atol=1e-10)

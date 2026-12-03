@@ -173,6 +173,9 @@ for _scope_arg in "${_scope_args[@]}"; do
     fi
     if [[ "$_scope_arg" == "--moe-sboed-v6" ]]; then
         for arg in "${_scope_args[@]}"; do
+            if [[ "$arg" == "--collaborative-soft" ]]; then
+                exec python3 -m tools.moe_sboed.v6.collaborative_soft "${_scope_args[@]}"
+            fi
             if [[ "$arg" == "--routing-specialization" ]]; then
                 exec python3 -m tools.moe_sboed.v6.routing_specialization "${_scope_args[@]}"
             fi
