@@ -12,6 +12,11 @@ from .staged_information import CubatureBelief
 
 class LocationQueries(GaussianLocationChannel):
     """Static, scalar Gaussian adapter. Probes receive the available history."""
+    def query_design(self, command, history):
+        # Commander outputs are normalized physical coordinates, already in [-1,1].
+        lo, hi = self.benchmark.design_bounds
+        return (lo + hi) / 2 + (hi - lo) / 2 * command
+
     def predictions(self, nodes, designs, history):
         return self.mean(nodes[:, None], designs[:, :, None]).squeeze(-1)
 
@@ -109,7 +114,7 @@ class InformationExperts(nn.Module):
     def discrimination(self, nodes, lw, mu, sd, cmd, history):
         d = self.model.latent_dim
         direction, probes = cmd.split((d,3*self.model.design_dim), -1)
-        x = self.model.feasible(probes.reshape(len(cmd),3,-1), history)
+        x = self.model.query_design(probes.reshape(len(cmd),3,-1), history)
         pred = self.model.predictions(nodes, x, history)
         self.calls['discrimination_predictions'] += pred.numel()
         tilt = (((nodes-mu[:,None])/sd[:,None]) * unit(direction)[:,None]).sum(-1)
@@ -130,24 +135,26 @@ class InformationExperts(nn.Module):
         full = self.rank == d
         axes = None if full else unit(raw.reshape(len(cmd),self.rank,d))
         direction = unit(raw) if full else axes[:,0]
-        factors = self.model.score_factors(nodes,self.model.feasible(probe,history),axes,history)
+        factors = self.model.score_factors(nodes,self.model.query_design(probe,history),axes,history)
         self.calls['fisher_node_queries'] += factors.size(0)*factors.size(1)
         fisher = factors.transpose(1,2) @ (weights[...,None]*factors)
-        # Soft scale floor keeps correlations smooth even in null-information directions.
-        scale = (fisher.diagonal(dim1=-2,dim2=-1)+.01).sqrt()
-        corr = fisher/(scale[:,:,None]*scale[:,None,:])
+        # Fractional reduction of a unit reference covariance in the queried coordinates.
+        # The eigenvalue map f -> f/(1+f) is one-to-one for every finite PSD Fisher.
+        identity = torch.eye(self.rank, dtype=fisher.dtype, device=fisher.device)
+        inverse = torch.linalg.inv_ex(identity + fisher)[0]
+        bounded = identity - (inverse + inverse.transpose(1,2)) * .5
         coord = direction if full else torch.nn.functional.one_hot(
             torch.zeros(len(cmd),dtype=torch.long,device=cmd.device),self.rank).to(cmd)
-        product = (fisher@coord[...,None]).squeeze(-1)
-        # Correlations retain sign; combine with a separate vector of diagonal scales.
-        return torch.cat((upper(corr),scale,(product*coord).sum(-1,keepdim=True),direction),-1)
+        variance_reduction = (bounded @ coord[...,None]).squeeze(-1)
+        return torch.cat((upper(bounded),bounded.diagonal(dim1=-2,dim2=-1),
+                          (variance_reduction*coord).sum(-1,keepdim=True),direction),-1)
 
     def opportunity(self, nodes, lw, mu, sd, cmd, history, t):
         if t+1 == self.horizon:
             return cmd.new_zeros(len(cmd),24)
         b, a = len(cmd), self.model.design_dim
         first, follow = cmd.reshape(b,4,a).split(2,1)
-        x = self.model.feasible(first,history)
+        x = self.model.query_design(first,history)
         pred = self.model.predictions(nodes,x,history)
         w = lw.exp()[:,None]
         mean = (pred*w).sum(-1)
@@ -163,9 +170,10 @@ class InformationExperts(nn.Module):
         shift = self.follow(torch.cat((delta, (y-mean[...,None])[...,None]),-1)).tanh()
         # Each of two initial probes, three possible observations and two adaptive
         # follow-ups has its own response. No discrete latent-node selection.
-        future_logits = follow[:,None,None] + shift[:,:,:,None]
+        base = follow[:,None,None]
+        future_command = base + (1-base.abs())*shift[:,:,:,None]
         branch_history = (history,x,y)
-        future = self.model.feasible(future_logits, branch_history)
+        future = self.model.query_design(future_command, branch_history)
         p2 = self.model.predictions(nodes,future.reshape(b,12,a),branch_history).reshape(b,2,3,2,-1)
         probabilities = post.exp()[:,:,:,None]
         m2 = (p2*probabilities).sum(-1,keepdim=True)

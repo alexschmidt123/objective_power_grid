@@ -117,6 +117,23 @@ class InformationTests(unittest.TestCase):
             grad=torch.autograd.grad(val,[p['actions'][0],*[e.command.weight for e in net.experts]])
             self.assertTrue(all(torch.isfinite(g).all() and g.abs().max()>0 for g in grad))
 
+    def test_physical_probe_coordinates_and_fisher_matrix(self):
+        net=self.net
+        v=torch.tensor([[-1., 1.],[-.8,.9]],dtype=torch.double,requires_grad=True)
+        probe=net.model.query_design(v,[])
+        torch.testing.assert_close(probe,4*v)
+        torch.testing.assert_close(torch.autograd.grad(probe.sum(),v)[0],torch.full_like(v,4))
+        nodes,lw=net.belief.integration(net.initial(2)[1],0)
+        cmd=torch.cat((torch.full((2,4),.5,dtype=torch.double),v),-1)
+        factors=net.model.score_factors(nodes,probe,None,[])
+        fisher=factors.transpose(1,2)@(lw.exp()[...,None]*factors)
+        eig,vec=torch.linalg.eigh(fisher)
+        expected=(vec*(eig/(1+eig))[:,None,:])@vec.transpose(1,2)
+        response=net.sensitivity(nodes,lw.exp(),cmd,[])
+        ix=torch.triu_indices(4,4)
+        torch.testing.assert_close(response[:,:10], expected[:,ix[0],ix[1]])
+        torch.testing.assert_close(response[:,10:14], expected.diagonal(dim1=1,dim2=2))
+
     def test_training_schedules(self):
         c=self.cfg
         self.assertEqual((c['uniform_updates'],c['joint_updates'],c['batch_size'],c['contrasts'],c['max_allocation_seconds']),

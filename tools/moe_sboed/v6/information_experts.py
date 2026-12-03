@@ -18,7 +18,7 @@ from src.research.moe_sboed.v6.information_training import posterior_loss, prefi
 from tools.moe_sboed.v6.staged_deployment import route_noise
 from tools.moe_sboed.v6.staged_training import channel_bank, development, streams, useful
 
-CONFIG = Path('configs/moe_sboed/v6/information_experts.yaml')
+CONFIG = Path('configs/moe_sboed/v6/query_fisher_repair.yaml')
 
 
 def configuration():
@@ -125,7 +125,7 @@ def main():
     net,opts=new(cfg,base,args.horizon,args.uniform,'cuda')
     full=cfg['uniform_updates']+cfg['joint_updates']
     method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
-    folder=allocate_run(args.experiments,'information_experts_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
+    folder=allocate_run(args.experiments,'query_fisher_repair_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
     with args.receipt.open('x') as f:
         f.write(str(folder)+'\n')
     def save(name,data):
