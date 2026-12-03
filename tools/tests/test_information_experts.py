@@ -1,0 +1,134 @@
+import math
+import unittest
+
+import torch
+from torch import nn
+
+from src.research.moe_sboed.v6.channel_coordination import compare_routes
+from src.research.moe_sboed.v6.information_experts import grouped_credit
+from src.research.moe_sboed.v6.information_training import trajectory,prefix_scores
+from tools.moe_sboed.v6.information_experts import configuration,new,update,group_stages
+from tools.moe_sboed.v6.staged_deployment import route_noise
+
+
+class InformationTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(1)
+        self.cfg,self.base=configuration()
+        self.net,_=new(self.cfg,self.base,3,False,'cpu')
+
+    def test_architecture_and_initialization(self):
+        uniform,_=new(self.cfg,self.base,3,True,'cpu')
+        net=self.net
+        for a,b in zip(net.parameters(),uniform.parameters()):
+            self.assertTrue(torch.equal(a,b))
+            self.assertNotEqual(a.data_ptr(),b.data_ptr())
+        self.assertEqual(len({e.project[0].weight.data_ptr() for e in net.experts}),4)
+        for e in net.experts:
+            self.assertEqual(e.norm.normalized_shape,(128,))
+            self.assertFalse(e.norm.elementwise_affine)
+            self.assertEqual(e.norm.eps,1e-5)
+        self.assertIsInstance(net.head[1],nn.SiLU)
+        self.assertEqual((net.head[0].in_features,net.head[0].out_features,net.head[-1].out_features),(128,32,2))
+        noise=torch.randn(8,3,dtype=torch.double)
+        state=net.initial(8)
+        head_inputs=[]
+        hook=net.head.register_forward_pre_hook(lambda module,args:head_inputs.append(args[0]))
+        action,row=net.step(state,[],0,noise,.15)
+        hook.remove()
+        self.assertEqual(row['features'].shape,(8,4,128))
+        self.assertTrue(all(v.shape[1]>3 for v in row['responses']))
+        torch.testing.assert_close(head_inputs[0],(row['g'][...,None]*row['features']).sum(1))
+        torch.testing.assert_close(action,net.model.feasible(net.head(head_inputs[0]),[]))
+        torch.testing.assert_close(row['features'].mean(-1),torch.zeros(8,4,dtype=torch.double))
+        self.assertTrue((row['g']>0).all())
+        _,fixed=uniform.step(state,[],0)
+        self.assertTrue(torch.all(fixed['g']==.25))
+        torch.testing.assert_close(net.basis.T@net.basis,torch.eye(3,dtype=torch.double))
+        torch.testing.assert_close(net.basis@net.basis.T,torch.eye(4,dtype=torch.double)-.25)
+        torch.testing.assert_close(net.router(row['inputs']),torch.zeros_like(noise))
+
+    def test_moments_queries_and_derivatives(self):
+        net=self.net
+        hidden=torch.randn(5,128,dtype=torch.double)
+        nodes,lw=net.belief.integration(hidden,1)
+        w,mu,sd=net.belief.parameters_at(hidden)
+        pts=nodes.reshape(5,8,8,4)
+        torch.testing.assert_close(pts.mean(2),mu)
+        delta=pts-mu[:,:,None]
+        torch.testing.assert_close(delta.transpose(-2,-1)@delta/8,torch.diag_embed(sd.square()))
+        mean=(w.exp()[...,None]*mu).sum(1)
+        torch.testing.assert_close((lw.exp()[...,None]*nodes).sum(1),mean)
+        c=nodes-mean[:,None]
+        m=mu-mean[:,None]
+        target=(w.exp()[:,:,None,None]*(torch.diag_embed(sd.square())+m[...,None]*m[:,:,None])).sum(1)
+        torch.testing.assert_close(c.transpose(1,2)@(lw.exp()[...,None]*c),target)
+        prior,pw=net.belief.integration(hidden,0)
+        torch.testing.assert_close(prior.transpose(1,2)@(pw.exp()[...,None]*prior),torch.eye(4,dtype=torch.double).expand(5,4,4))
+        eps=torch.randn(5,3,dtype=torch.double)
+        state=net.observe(net.initial(5),torch.randn(5,3,dtype=torch.double))
+        def query(h,t):
+            return net.step((state[0],h),[],t,eps,.15)[1]['responses']
+        original=query(hidden,1)
+        changed=query(hidden+.2,1)
+        self.assertTrue(all(not torch.allclose(a,b) for a,b in zip(original,changed)))
+        self.assertEqual(torch.count_nonzero(query(hidden,2)[3]).item(),0)
+        # Central differences through the belief, normalized directions, Fisher matrix,
+        # hypothetical observation updates and adaptive follow-up designs, before clipping.
+        h=hidden.requires_grad_()
+        direction=torch.randn_like(h)
+        for j in (2,3):
+            def value(x):
+                return query(x,1)[j].asinh().sum()
+            analytic=(torch.autograd.grad(value(h),h)[0]*direction).sum()
+            step=1e-6
+            exact=(value(h+step*direction)-value(h-step*direction))/(2*step)
+            torch.testing.assert_close(analytic,exact,atol=2e-5,rtol=1e-5)
+
+    def test_replay_and_snapshot_gradients(self):
+        net=self.net
+        th=torch.randn(5,4,dtype=torch.double)
+        eps=route_noise(198101,0,5,3,'cpu')
+        path=trajectory(net,th,torch.randn(5,3,1,dtype=torch.double),eps,.15)
+        neg=torch.randn(5,7,4,dtype=torch.double)
+        saved=net.step
+        alt=[]
+        def record(*args,**kwargs):
+            x,info=saved(*args,**kwargs)
+            alt.append(x)
+            return x,info
+        net.step=record
+        c=compare_routes(net,path,eps,.15,0,'spce',neg)
+        self.assertFalse(c.requires_grad)
+        self.assertEqual(len(alt),3)
+        self.assertTrue(all(not torch.allclose(x,y) for x,y in zip(alt,path['actions'])))
+        self.assertEqual(net.calls['router_replay_likelihoods'],5*8*6)
+        net.step=saved
+        stages=[0,1,2,0,1]
+        for mode in ('spce','variational_ba'):
+            contrasts=neg if mode=='spce' else None
+            by_group=grouped_credit(net,path,eps,.15,stages,mode,contrasts)
+            expected=torch.stack([compare_routes(net,path,eps,.15,t,mode,contrasts)[i] for i,t in enumerate(stages)])
+            torch.testing.assert_close(by_group,expected,rtol=1e-10,atol=1e-10)
+        net.belief.requires_grad_(False)
+        for mode in ('spce','variational_ba'):
+            p=trajectory(net,th,torch.randn(5,3,1,dtype=torch.double),eps,.15)
+            val=prefix_scores(net,p,mode,neg)[:,-1].mean()
+            grad=torch.autograd.grad(val,[p['actions'][0],*[e.command.weight for e in net.experts]])
+            self.assertTrue(all(torch.isfinite(g).all() and g.abs().max()>0 for g in grad))
+
+    def test_training_schedules(self):
+        c=self.cfg
+        self.assertEqual((c['uniform_updates'],c['joint_updates'],c['batch_size'],c['contrasts'],c['max_allocation_seconds']),
+                         (14000,6000,2000,2000,14400))
+        self.assertGreater(len(set(group_stages(101,30,20))),1)
+        c=dict(c,batch_size=8,contrasts=7,credit_group=2,uniform_updates=1,joint_updates=2)
+        for mode in ('spce','variational_ba'):
+            for uniform in (True,False):
+                net,opts=new(c,self.base,3,uniform,'cpu')
+                start=[p.clone() for p in net.router.parameters()]
+                for u in (1,2):
+                    r=update(net,c,opts,u,mode,'cpu',4)
+                    self.assertTrue(all(math.isfinite(x) for x in r['raw_gradient_norm'].values()))
+                    self.assertEqual('router' in r['raw_gradient_norm'],not uniform and u==2)
+                self.assertEqual(any(not torch.equal(a,b) for a,b in zip(start,net.router.parameters())),not uniform)

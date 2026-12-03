@@ -1,0 +1,220 @@
+"""Independent two-phase training and locked evaluation of the 128-feature V6."""
+import argparse
+import hashlib
+import json
+import math
+import random
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import yaml
+
+from src.results.run_directory import allocate_run
+from src.research.location_evaluation import contrast_scores
+from src.research.moe_sboed.v6.information_experts import InformationExperts, LocationQueries, grouped_credit
+from src.research.moe_sboed.v6.information_training import posterior_loss, prefix_scores, trajectory
+from tools.moe_sboed.v6.staged_deployment import route_noise
+from tools.moe_sboed.v6.staged_training import channel_bank, development, streams, useful
+
+CONFIG = Path('configs/moe_sboed/v6/information_experts.yaml')
+
+
+def configuration():
+    cfg = yaml.safe_load(CONFIG.read_text())
+    for key in ('training','benchmark'):
+        if hashlib.sha256(Path(cfg[key+'_lock']).read_bytes()).hexdigest() != cfg[key+'_lock_sha256']:
+            raise ValueError('Benchmark or schedule lock changed')
+    return cfg, yaml.safe_load(Path(cfg['training_lock']).read_text())
+
+
+def new(cfg, base, horizon, uniform, device):
+    torch.manual_seed(cfg['seed'])
+    net = InformationExperts(LocationQueries(base),horizon,uniform,cfg).double().to(device)
+    groups = dict(design=net.design_parameters(), posterior=list(net.belief.parameters()))
+    if not uniform:
+        groups['router'] = list(net.router.parameters())
+    opts = {key:torch.optim.Adam(params,lr=cfg['learning_rate'],betas=tuple(cfg['betas']))
+            for key,params in groups.items()}
+    return net,opts
+
+
+def group_stages(seed, horizon, count):
+    rng = random.Random(seed)
+    return [rng.randrange(horizon) for _ in range(count)]
+
+
+def update(net,cfg,opts,u,mode,device,micro):
+    batch = cfg['batch_size']
+    group = min(batch,cfg['credit_group'])
+    if micro % group or batch % group:
+        raise ValueError('Microbatch boundaries must preserve episode groups')
+    joint = u>cfg['uniform_updates']
+    net.phase = 'joint' if joint else 'uniform'
+    routed = joint and not net.uniform
+    progress = max(0,u-cfg['uniform_updates']-1)/max(1,cfg['joint_updates']-1)
+    sigma = (1-progress)*cfg['router_sigma_start']+progress*cfg['router_sigma_end']
+    stages = group_stages(cfg['seed']+701023*u,net.horizon,batch//group)
+    gen = streams(device,cfg['seed']+100003*u)
+    for opt in opts.values():
+        opt.zero_grad(set_to_none=True)
+    total = nll = 0.
+    for i in range(0,batch,micro):
+        n=min(micro,batch-i)
+        draws=[]
+        for _ in range(n//group):
+            theta = net.model.prior((group,),gen[0])
+            noise = torch.randn(group,net.horizon,net.model.obs_dim,dtype=theta.dtype,device=device,generator=gen[1])
+            eps = torch.randn(group,net.horizon,3,dtype=theta.dtype,device=device,generator=gen[2])
+            neg = net.model.prior((group,cfg['contrasts']),gen[3]) if mode=='spce' else None
+            draws.append((theta,noise,eps,neg))
+        theta,noise,eps,neg = [torch.cat(v) if v[0] is not None else None for v in zip(*draws)]
+        net.belief.requires_grad_(False)
+        net.router.requires_grad_(False)
+        path=trajectory(net,theta,noise,eps,sigma)
+        score=prefix_scores(net,path,mode,neg)[:,-1]
+        if routed:
+            sampled=[stages[(i+j)//group] for j in range(n)]
+            credit=grouped_credit(net,path,eps,sigma,sampled,mode,neg)
+            index=torch.tensor(sampled,device=device)
+            rows=torch.arange(n,device=device)
+            state=torch.stack([r['inputs'].detach() for r in path['records']],1)[rows,index]
+            net.router.requires_grad_(True)
+            mean=net.router(state)
+            direction=eps[rows,index]*credit[:,None]*(net.horizon/sigma)
+            (-(mean*direction.detach()).sum()/batch).backward()
+            net.router.requires_grad_(False)
+        (-score.sum()/batch).backward()
+        total+=score.detach().sum().item()/batch
+        net.belief.requires_grad_(True)
+        fit=posterior_loss(net,path)
+        (fit*n/batch).backward()
+        nll+=fit.detach().item()*n/batch
+    norms={}
+    for name,opt in opts.items():
+        if name=='router' and not routed:
+            continue
+        params=opt.param_groups[0]['params']
+        norms[name]=float(torch.nn.utils.clip_grad_norm_(params,cfg['group_gradient_cap'],error_if_nonfinite=True))
+        opt.step()
+    if u%cfg['decay_every']==0:
+        for opt in opts.values():
+            for g in opt.param_groups:
+                g['lr']*=cfg['lr_decay']
+    return dict(update=u,phase=net.phase,spce_or_ba=total,posterior_nll=nll,raw_gradient_norm=norms)
+
+
+def clock():
+    torch.cuda.synchronize()
+    return time.monotonic()
+
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument('--horizon',choices=(15,30),type=int,required=True)
+    ap.add_argument('--uniform',action='store_true')
+    ap.add_argument('--profile',action='store_true')
+    ap.add_argument('--receipt',type=Path,required=True)
+    ap.add_argument('--experiments',type=Path,required=True)
+    ap.add_argument('--bank-dir',type=Path,required=True)
+    ap.add_argument('--charged-seconds',type=int,default=0)
+    ap.add_argument('--estimator',choices=('spce','variational_ba'),default='spce')
+    args=ap.parse_args()
+    cfg,base=configuration()
+    net,opts=new(cfg,base,args.horizon,args.uniform,'cuda')
+    full=cfg['uniform_updates']+cfg['joint_updates']
+    method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
+    folder=allocate_run(args.experiments,'information_experts_'+args.estimator+('_profile' if args.profile else ''),args.horizon,[method])
+    with args.receipt.open('x') as f:
+        f.write(str(folder)+'\n')
+    def save(name,data):
+        (folder/name).write_text(json.dumps(data,indent=2,allow_nan=False)+'\n')
+    (folder/'config.yaml').write_bytes(CONFIG.read_bytes())
+    save('manifest.json',dict(method=method,estimator=args.estimator,horizon=args.horizon,seed=cfg['seed'],
+                              parameters={n:sum(p.numel() for p in m.parameters()) for n,m in net.named_children()},
+                              gpu=torch.cuda.get_device_name(),dtype='float64',prior_allocation_seconds=args.charged_seconds))
+    start=clock()
+    if args.profile:
+        # Measure complete logical batches through the actual optimizer at each phase.
+        timings={}
+        chunks={}
+        for phase,u in [('uniform',1),('joint',cfg['uniform_updates']+1)]:
+            for micro in (2000,1000,500,200,100):
+                try:
+                    times=[]
+                    for k in range(3):
+                        tick=clock()
+                        update(net,cfg,opts,u+k,args.estimator,'cuda',micro)
+                        times.append(clock()-tick)
+                    chunks[phase]=micro
+                    timings[phase]=times
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    if micro==100:
+                        raise
+                    for opt in opts.values():
+                        opt.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+        projection=sum(cfg[p+'_updates']*max(times[1:]) for p,times in timings.items())
+        save('profile.json',dict(seconds=timings,physical_chunks=chunks,projected_seconds=projection,
+                                 wall_seconds=clock()-start,model_queries=dict(net.calls),
+                                 peak_gpu_bytes=torch.cuda.max_memory_allocated()))
+        return
+    profile=args.receipt.with_name(args.receipt.name.replace('full-','profile-'))
+    chunks=json.loads((Path(profile.read_text().strip())/'profile.json').read_text())['physical_chunks']
+    longest=0.
+    for u in range(1,full+1):
+        if clock()-start+args.charged_seconds+longest+cfg['evaluation_reserve_seconds']>=cfg['max_allocation_seconds']:
+            save('status.json',dict(status='budget_stop',completed_updates=u-1,model_queries=dict(net.calls)))
+            return
+        tick=clock()
+        row=update(net,cfg,opts,u,args.estimator,'cuda',chunks['joint' if u>cfg['uniform_updates'] else 'uniform'])
+        row['seconds']=clock()-tick
+        longest=max(longest,row['seconds'])
+        if u<=5 or u%25==0:
+            with (folder/'learning.jsonl').open('a') as f:
+                f.write(json.dumps(row,allow_nan=False)+'\n')
+        if u in (1000,6000,cfg['uniform_updates'],full):
+            result=development(net,cfg,args.estimator)
+            save(f'validation-{u}.json',result)
+            if args.estimator=='variational_ba' and not useful(result,cfg):
+                save('status.json',dict(status='BA_validation_failed',completed_updates=u))
+                return
+        if u%100==0:
+            torch.save(net.state_dict(),folder/'checkpoint.tmp')
+            (folder/'checkpoint.tmp').replace(folder/'checkpoint.pt')
+    offline=clock()-start
+    save('training.json',dict(seconds=offline,episodes=full*cfg['batch_size'],observations=full*cfg['batch_size']*args.horizon,
+                             contrastive_likelihoods=full*cfg['batch_size']*args.horizon*(cfg['contrasts']+1) if args.estimator=='spce' else 0,
+                             design_updates=full,posterior_updates=full,router_updates=0 if args.uniform else cfg['joint_updates'],
+                             model_queries=dict(net.calls),peak_gpu_bytes=torch.cuda.max_memory_allocated()))
+    arrays,protocol=channel_bank(base,cfg,args.bank_dir,args.horizon)
+    truth,noise,bank=[torch.as_tensor(x,device='cuda',dtype=torch.float64) for x in arrays]
+    if (len(truth),len(bank))!=(2000,1000000):
+        raise ValueError('Incompatible evaluation draws')
+    curves=[]
+    statistics=[]
+    rollout=scoring=0.
+    net.phase='joint'
+    with torch.inference_mode():
+        for i in range(0,len(truth),16):
+            tick=clock()
+            eps=route_noise(cfg['deployment_seed'],i,16,args.horizon,'cuda')
+            path=trajectory(net,truth[i:i+16],noise[i:i+16,:args.horizon],eps,cfg['deployment_sigma'])
+            rollout+=clock()-tick
+            statistics.append(torch.stack([torch.cat((r['g'],torch.stack(
+                [v.square().mean(-1).sqrt() for v in r['responses']],-1)),1) for r in path['records']],1).cpu().numpy())
+            tick=clock()
+            curves.append(contrast_scores(net.model.benchmark,path,bank,16384,'cuda')[0].numpy())
+            scoring+=clock()-tick
+    scores=np.concatenate(curves)
+    np.save(folder/'canonical_curves.npy',scores)
+    np.save(folder/'gates_and_response_rms.npy',np.concatenate(statistics))
+    save('evaluation.json',dict(eig=float(scores[:,-1].mean()),mcse=float(scores[:,-1].std(ddof=1)/math.sqrt(len(scores))),
+                                protocol=protocol,rollout_seconds=rollout,scoring_seconds=scoring,batch=16))
+    save('status.json',dict(status='completed',completed_updates=full,wall_seconds=clock()-start))
+
+
+if __name__=='__main__':
+    main()

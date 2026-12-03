@@ -1,0 +1,255 @@
+"""Fresh likelihood-aware experts for explicit-likelihood sequential design."""
+import math
+from collections import Counter
+
+import torch
+from torch import nn
+
+from .channel_coordination import GaussianLocationChannel, discrete_kl
+from .observed_history import HistoryExpert
+from .staged_information import CubatureBelief
+
+
+class LocationQueries(GaussianLocationChannel):
+    """Static, scalar Gaussian adapter. Probes receive the available history."""
+    def predictions(self, nodes, designs, history):
+        return self.mean(nodes[:, None], designs[:, :, None]).squeeze(-1)
+
+    def noise_variance(self, history):
+        return self.sigma**2
+
+    def score_factors(self, nodes, design, directions, history):
+        # Analytic derivative of the original location mean, divided by noise SD.
+        delta = nodes.unflatten(-1, (-1, 2)) - design[:, None, None]
+        inv = (delta.square().sum(-1) + 1e-4).reciprocal()
+        grad = (-2 * delta * inv.square()[..., None] /
+                (.1 + inv.sum(-1))[..., None, None]).flatten(-2) / self.sigma
+        return grad if directions is None else grad @ directions.transpose(-1, -2)
+
+
+def unit(x):
+    return x / (x.square().sum(-1, keepdim=True) + .01).sqrt()
+
+
+def upper(x):
+    idx = torch.triu_indices(x.size(-1), x.size(-1), device=x.device)
+    return x[..., idx[0], idx[1]]
+
+
+class Expert(nn.Module):
+    def __init__(self, context_dim, command_dim, response_dim):
+        super().__init__()
+        self.command = nn.Linear(context_dim, command_dim)
+        self.condition = nn.Sequential(nn.Linear(context_dim + command_dim, 32), nn.SiLU(),
+                                      nn.Linear(32, command_dim + 128))
+        nn.init.zeros_(self.condition[-1].weight)
+        nn.init.zeros_(self.condition[-1].bias)
+        self.project = nn.Sequential(nn.Linear(response_dim, 128), nn.SiLU(),
+                                     nn.Linear(128, 128), nn.SiLU())
+        self.norm = nn.LayerNorm(128, eps=1e-5, elementwise_affine=False)
+
+    def query(self, context):
+        base = self.command(context).tanh()
+        delta, gain = self.condition(torch.cat((context, base), -1)).split((base.size(-1), 128), -1)
+        return base + .25 * delta.tanh() * (1 - base.abs()), 1 + .5 * gain.tanh()
+
+    def forward(self, response, gain):
+        return self.norm(self.project(response.asinh()) * gain)
+
+
+class InformationExperts(nn.Module):
+    def __init__(self, model, horizon, uniform, cfg):
+        super().__init__()
+        self.model, self.horizon, self.uniform = model, horizon, uniform
+        self.phase = 'joint'
+        self.calls = Counter()
+        d, a, w = model.latent_dim, model.design_dim, cfg['reader_width']
+        self.encoder = nn.Sequential(nn.Linear(a + model.obs_dim, 256), nn.ReLU(), nn.Linear(256, w))
+        self.readers = nn.ModuleList(HistoryExpert(w) for _ in range(4))
+        self.belief = CubatureBelief(model, cfg['posterior_width'], cfg['components'])
+        r = self.rank = d if d <= 8 else 4
+        ctx = w + 1 + 2*d
+        # E1 also encodes the unordered weighted Gaussian component set.
+        self.component = nn.Sequential(nn.Linear(2*d + 1, 32), nn.SiLU())
+        covariance_width = d*(d+1)//2 if d <= 8 else d
+        cmd = (d, d + 3*a, d + a if r == d else r*d + a, 4*a)
+        widths = (32 + 4*d + covariance_width + 1, 21 + 2*d,
+                  r*(r+1)//2 + r + 1 + d, 24)
+        self.experts = nn.ModuleList(Expert(ctx, c, n) for c, n in zip(cmd, widths))
+        self.follow = nn.Linear(d + 1, a, bias=False)
+        self.head = nn.Sequential(nn.Linear(128,32), nn.SiLU(), nn.Linear(32,a))
+        self.router = nn.Sequential(nn.Linear(512 + ctx,64), nn.SiLU(), nn.Linear(64,3))
+        nn.init.zeros_(self.router[-1].weight)
+        nn.init.zeros_(self.router[-1].bias)
+        basis = torch.tensor([[1,1,1],[-1,1,1],[0,-2,1],[0,0,-3]], dtype=torch.float64)
+        self.register_buffer('basis', basis / basis.norm(dim=0))
+        self.router.requires_grad_(False)
+
+    def initial(self, batch):
+        ref = self.head[0].weight
+        return ref.new_zeros(batch,0,self.encoder[-1].out_features), ref.new_zeros(batch,self.belief.encoder.hidden_size)
+
+    def observe(self, state, token):
+        tokens, hidden = state
+        _, h = self.belief.encoder(token[:,None], hidden[None].contiguous())
+        return torch.cat((tokens, self.encoder(token)[:,None]),1), h[0]
+
+    def geometry(self, nodes, weights, mu, sd, components, cmd):
+        logprob, centers, scales = components
+        direction = unit(cmd)
+        centered = nodes - mu[:,None]
+        coord = (centered * direction[:,None]).sum(-1)
+        attention = (logprob + (((centers - mu[:,None]) / sd[:,None]) * direction[:,None]).sum(-1)).softmax(-1)
+        embed = self.component(torch.cat((centers, scales.log(), logprob.exp()[...,None]), -1))
+        cross = (weights[...,None] * centered * coord[...,None]).sum(1)
+        covariance = upper(centered.transpose(1,2) @ (weights[...,None] * centered)) if mu.size(1)<=8 else sd.square()
+        return torch.cat(((attention[...,None]*embed).sum(1), mu, sd, direction, cross, covariance,
+                          (weights*coord.square()).sum(1,keepdim=True)), -1)
+
+    def discrimination(self, nodes, lw, mu, sd, cmd, history):
+        d = self.model.latent_dim
+        direction, probes = cmd.split((d,3*self.model.design_dim), -1)
+        x = self.model.feasible(probes.reshape(len(cmd),3,-1), history)
+        pred = self.model.predictions(nodes, x, history)
+        self.calls['discrimination_predictions'] += pred.numel()
+        tilt = (((nodes-mu[:,None])/sd[:,None]) * unit(direction)[:,None]).sum(-1)
+        wp, wm = (lw+tilt).softmax(-1), (lw-tilt).softmax(-1)
+        pieces = []
+        for w in (lw.exp(),wp,wm):
+            mean = (pred*w[:,None]).sum(-1)
+            var = ((pred-mean[...,None]).square()*w[:,None]).sum(-1)
+            pieces.extend((mean,var))
+        # Gaussian pairwise KL averaged over iid cubature draws = Var(mean)/noise variance.
+        pieces.extend((pieces[1]/self.model.noise_variance(history),
+                       (wp[...,None]*nodes).sum(1), (wm[...,None]*nodes).sum(1)))
+        return torch.cat(pieces,-1)
+
+    def sensitivity(self, nodes, weights, cmd, history):
+        d, a = self.model.latent_dim, self.model.design_dim
+        raw, probe = cmd.split((cmd.size(-1)-a,a),-1)
+        full = self.rank == d
+        axes = None if full else unit(raw.reshape(len(cmd),self.rank,d))
+        direction = unit(raw) if full else axes[:,0]
+        factors = self.model.score_factors(nodes,self.model.feasible(probe,history),axes,history)
+        self.calls['fisher_node_queries'] += factors.size(0)*factors.size(1)
+        fisher = factors.transpose(1,2) @ (weights[...,None]*factors)
+        # Soft scale floor keeps correlations smooth even in null-information directions.
+        scale = (fisher.diagonal(dim1=-2,dim2=-1)+.01).sqrt()
+        corr = fisher/(scale[:,:,None]*scale[:,None,:])
+        coord = direction if full else torch.nn.functional.one_hot(
+            torch.zeros(len(cmd),dtype=torch.long,device=cmd.device),self.rank).to(cmd)
+        product = (fisher@coord[...,None]).squeeze(-1)
+        # Correlations retain sign; combine with a separate vector of diagonal scales.
+        return torch.cat((upper(corr),scale,(product*coord).sum(-1,keepdim=True),direction),-1)
+
+    def opportunity(self, nodes, lw, mu, sd, cmd, history, t):
+        if t+1 == self.horizon:
+            return cmd.new_zeros(len(cmd),24)
+        b, a = len(cmd), self.model.design_dim
+        first, follow = cmd.reshape(b,4,a).split(2,1)
+        x = self.model.feasible(first,history)
+        pred = self.model.predictions(nodes,x,history)
+        w = lw.exp()[:,None]
+        mean = (pred*w).sum(-1)
+        var = ((pred-mean[...,None]).square()*w).sum(-1)
+        noise = self.model.noise_variance(history)
+        offsets = cmd.new_tensor([-math.sqrt(3),0,math.sqrt(3)])
+        y = mean[...,None] + (var+noise).sqrt()[...,None]*offsets
+        ll = -.5*(y[...,None]-pred[:,:,None]).square()/noise
+        post = (lw[:,None,None] + ll).log_softmax(-1)
+        gain = discrete_kl(post,lw[:,None,None])
+        new_mean = post.exp() @ nodes[:,None]
+        delta = (new_mean-mu[:,None,None])/sd[:,None,None]
+        shift = self.follow(torch.cat((delta, (y-mean[...,None])[...,None]),-1)).tanh()
+        # Each of two initial probes, three possible observations and two adaptive
+        # follow-ups has its own response. No discrete latent-node selection.
+        future_logits = follow[:,None,None] + shift[:,:,:,None]
+        branch_history = (history,x,y)
+        future = self.model.feasible(future_logits, branch_history)
+        p2 = self.model.predictions(nodes,future.reshape(b,12,a),branch_history).reshape(b,2,3,2,-1)
+        probabilities = post.exp()[:,:,:,None]
+        m2 = (p2*probabilities).sum(-1,keepdim=True)
+        v2 = ((p2-m2).square()*probabilities).sum(-1)
+        # Gaussian entropy upper bound used as a conditional utility proxy.
+        proxy = .5*torch.log1p(v2/noise)
+        self.calls['opportunity_predictions'] += pred.numel()+p2.numel()
+        self.calls['opportunity_likelihoods'] += ll.numel()
+        return torch.cat((gain.flatten(1),y.flatten(1),proxy.flatten(1)), -1)
+
+    def step(self,state,history,t,eps=None,sigma=0.,intervention=None,force_uniform=False):
+        tokens,bh = state
+        rem = bh.new_full((len(bh),1),(self.horizon-t)/self.horizon)
+        context = torch.cat((tokens.sum(1)/math.sqrt(max(t,1)),rem),-1)
+        nodes,lw = self.belief.integration(bh,t)
+        w = lw.exp()
+        mu = (w[...,None]*nodes).sum(1)
+        sd = ((w[...,None]*(nodes-mu[:,None]).square()).sum(1)+1e-10).sqrt()
+        components = self.belief.parameters_at(bh) if t else (mu.new_zeros(len(mu),1),mu[:,None],sd[:,None])
+        summary = torch.cat((mu,sd),-1)
+        queries = [expert.query(torch.cat((reader(context,tokens),summary),-1))
+                   for reader,expert in zip(self.readers,self.experts)]
+        cmd,gains = zip(*queries)
+        responses = (self.geometry(nodes,w,mu,sd,components,cmd[0]),
+                     self.discrimination(nodes,lw,mu,sd,cmd[1],history),
+                     self.sensitivity(nodes,w,cmd[2],history),
+                     self.opportunity(nodes,lw,mu,sd,cmd[3],history,t))
+        features = torch.stack([e(v,g) for e,v,g in zip(self.experts,responses,gains)],1)
+        inputs = torch.cat((features.flatten(1),context,summary),-1)
+        gates = bh.new_full((len(bh),4),.25)
+        if self.phase=='joint' and not self.uniform and not force_uniform:
+            if eps is None or sigma<=0:
+                raise ValueError('Stochastic routing requires explicit innovations and positive SD')
+            gates = ((self.router(inputs)+sigma*eps) @ self.basis.T).softmax(-1)
+        if intervention is not None:
+            gates = intervention(gates)
+        action = self.model.feasible(self.head((features*gates[...,None]).sum(1)),history)
+        return action,dict(inputs=inputs,g=gates,features=features,responses=responses)
+
+    def design_parameters(self):
+        return [p for n,p in self.named_parameters() if not n.startswith(('belief.','router.'))]
+
+
+@torch.no_grad()
+def grouped_credit(net,path,eps,sigma,stages,mode,negatives):
+    """Vectorize independent stage choices. Evaluate alternate actions only on active suffixes."""
+    from .channel_coordination import posterior_branch_credit
+    theta=path['truth']
+    particles=theta[:,None] if negatives is None else torch.cat((theta[:,None],negatives),1)
+    prefix=theta.new_zeros(particles.shape[:2])
+    positive=torch.zeros_like(prefix)
+    negative=torch.zeros_like(prefix)
+    state=net.initial(len(theta))
+    history=[]
+    # Choose indices on CPU before the rollout, without device synchronization in the loop.
+    stage=torch.tensor(stages)
+    device=theta.device
+    for t,(x,y) in enumerate(zip(path['actions'],path['observations'])):
+        factual=net.model.log_channel(particles,x[:,None],y[:,None])
+        net.calls['router_replay_likelihoods']+=factual.numel()
+        active=(stage<=t).nonzero().flatten()
+        index=active.to(device)
+        before=(stage>t).to(device)[:,None]
+        prefix+=before*factual
+        positive+=(~before)*factual
+        other=x
+        if len(active):
+            sign=torch.where(stage[active]==t,-1,1).to(device)[:,None]
+            adaptive,_=net.step(tuple(s[index] for s in state),[p[index] for p in history],
+                                t,eps[index,t]*sign,sigma)
+            other=x.index_copy(0,index,adaptive)
+            ll=net.model.log_channel(particles[index],adaptive[:,None],y[index,None])
+            negative[index]+=ll
+            net.calls['router_replay_likelihoods']+=ll.numel()
+        history.append(other)
+        state=net.observe(state,net.model.token(other,y))
+    pair=torch.stack((positive,negative),1)
+    if mode=='spce':
+        return posterior_branch_credit(prefix,pair)
+    stage=stage.to(device)
+    rows=torch.arange(len(theta),device=device)
+    base=torch.where(stage==0,net.model.log_prior(theta),
+                     net.belief.log_density(path['belief_states'][rows,(stage-1).clamp_min(0)],theta))
+    weights=pair.squeeze(-1).softmax(1)
+    factual_gain=net.belief.log_density(path['belief_states'][:,-1],theta)-base
+    alt_gain=net.belief.log_density(state[1],theta)-base
+    return weights[:,0]*factual_gain-weights[:,1]*alt_gain
