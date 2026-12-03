@@ -357,7 +357,7 @@ class InformationExperts(nn.Module):
 
 
 @torch.no_grad()
-def grouped_credit(net,path,eps,sigma,stages,mode,negatives):
+def grouped_credit(net,path,eps,sigma,stages,mode,negatives,*,return_sign_mean=False):
     """Vectorize independent stage choices. Evaluate alternate actions only on active suffixes."""
     from .channel_coordination import posterior_branch_credit
     theta=path['truth']
@@ -391,7 +391,7 @@ def grouped_credit(net,path,eps,sigma,stages,mode,negatives):
         state=net.observe(state,net.model.token(other,y))
     pair=torch.stack((positive,negative),1)
     if mode=='spce':
-        return posterior_branch_credit(prefix,pair)
+        return posterior_branch_credit(prefix,pair,return_sign_mean=return_sign_mean)
     stage=stage.to(device)
     rows=torch.arange(len(theta),device=device)
     base=torch.where(stage==0,net.model.log_prior(theta),
@@ -399,4 +399,7 @@ def grouped_credit(net,path,eps,sigma,stages,mode,negatives):
     weights=pair.squeeze(-1).softmax(1)
     factual_gain=net.belief.log_density(path['belief_states'][:,-1],theta)-base
     alt_gain=net.belief.log_density(state[1],theta)-base
-    return weights[:,0]*factual_gain-weights[:,1]*alt_gain
+    credit = weights[:,0]*factual_gain-weights[:,1]*alt_gain
+    if return_sign_mean:
+        return credit, weights[:,0]-weights[:,1]
+    return credit

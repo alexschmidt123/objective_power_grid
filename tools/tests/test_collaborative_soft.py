@@ -188,3 +188,32 @@ class CollaborativeTests(unittest.TestCase):
             self.assertEqual(changed, not uniform)
             self.assertEqual('router' in row['raw_gradient_norm'],not uniform)
             self.assertEqual(net.calls['router_replay_likelihoods']>0, not uniform)
+
+    def test_stage_credit_baseline_is_lagged_and_reuses_replay(self):
+        cfg, base = configuration(CONFIG.with_name('collaborative_soft_t30_stage_credit_8k.yaml'))
+        parent, _ = configuration(CONFIG.with_name('collaborative_soft_t30_expert_tasks_8k.yaml'))
+        self.assertEqual(dict(parent,stage_credit_baseline=True),cfg)
+        cfg.update(batch_size=8,contrasts=9,credit_group=2,auxiliary_prefix_batch=12)
+        learned, oa = new(cfg,base,4,False,'cpu',CollaborativeSoft)
+        chunked, ob = new(cfg,base,4,False,'cpu',CollaborativeSoft)
+        control, oc = new(dict(cfg,stage_credit_baseline=False),base,4,False,'cpu',CollaborativeSoft)
+        uniform, _ = new(cfg,base,4,True,'cpu',CollaborativeSoft)
+        self.assertFalse(hasattr(uniform,'routing_baseline'))
+        for step in (1,2,3):
+            before = learned.routing_baseline.coefficients().clone()
+            row = update(learned,cfg,oa,step,'spce','cpu',8)
+            update(chunked,cfg,ob,step,'spce','cpu',4)
+            update(control,cfg,oc,step,'spce','cpu',8)
+            self.assertEqual(row['routing_baseline']['coefficients_used'],before.tolist())
+            self.assertEqual(learned.calls['router_replay_likelihoods'],control.calls['router_replay_likelihoods'])
+            for k,v in learned.state_dict().items():
+                torch.testing.assert_close(v,chunked.state_dict()[k],rtol=1e-7,atol=1e-9)
+            if step==1:
+                self.assertTrue((before==0).all())
+                for p,c in zip(learned.parameters(),control.parameters()):
+                    torch.testing.assert_close(p,c,rtol=0,atol=0)
+                self.assertGreater(learned.routing_baseline.coefficients().abs().max().item(),0.)
+        self.assertTrue(any(not torch.equal(a,b) for a,b in zip(learned.router.parameters(),control.router.parameters())))
+        restored, _ = new(cfg,base,4,False,'cpu',CollaborativeSoft)
+        restored.load_state_dict(learned.state_dict())
+        torch.testing.assert_close(restored.routing_baseline.coefficients(),learned.routing_baseline.coefficients())

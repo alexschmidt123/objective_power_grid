@@ -17,6 +17,7 @@ class TestCoordination(unittest.TestCase):
         prior = torch.tensor([.3,.7],dtype=torch.float64)
         true_difference = expected_credit = 0.
         raw_second = rb_second = 0.
+        outcomes = []
         for first,second in itertools.product((0,1),repeat=2):
             likelihood = []
             for sign in (0,1):
@@ -29,11 +30,20 @@ class TestCoordination(unittest.TestCase):
             label_gain = (posterior/prior).log()*prior.new_tensor([[1.],[-1.]])
             true_difference += float((joint*label_gain).sum())
             raw_second += float((joint*label_gain.square()).sum())
-            credit = posterior_branch_credit(prior.log()[None],table.log()[None]).item()
+            credit, sign_mean = posterior_branch_credit(prior.log()[None],table.log()[None],return_sign_mean=True)
+            torch.testing.assert_close(sign_mean[0],(joint[0].sum()-joint[1].sum())/joint.sum())
+            outcomes.append((joint.sum().item(),credit.item(),sign_mean.item()))
+            credit = credit.item()
             expected_credit += joint.sum().item()*credit
             rb_second += joint.sum().item()*credit**2
         self.assertAlmostEqual(true_difference,expected_credit,places=13)
         self.assertLess(rb_second,raw_second)
+        self.assertAlmostEqual(sum(p*d for p,c,d in outcomes),0.,places=14)
+        # Exact expectations under the predictive mixture; any fixed baseline is unbiased.
+        b_star = sum(p*c*d for p,c,d in outcomes) / sum(p*d*d for p,c,d in outcomes)
+        for b in (0., .7, -1., b_star):
+            self.assertAlmostEqual(sum(p*(c-b*d) for p,c,d in outcomes), true_difference, places=13)
+        self.assertLess(sum(p*(c-b_star*d)**2 for p,c,d in outcomes),rb_second)
         self.assertGreater(abs(true_difference),1e-4)
         identical = torch.zeros(3,2,4,dtype=torch.float64)
         torch.testing.assert_close(posterior_branch_credit(identical[:,0],identical),torch.zeros_like(identical[:,0,0]))

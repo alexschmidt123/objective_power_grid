@@ -30,9 +30,36 @@ def configuration(config=CONFIG):
     return cfg, yaml.safe_load(Path(cfg['training_lock']).read_text())
 
 
+class StageCreditBaseline(torch.nn.Module):
+    """Lagged least squares for the three-dimensional Gaussian mean score.
+
+    For each stage, regress epsilon*C on epsilon*E[sign | observed suffix].
+    One unit of ridge mass starts the coefficient at zero and keeps it finite
+    when both branches have equal likelihood. Buffers belong to training only.
+    """
+    def __init__(self, reference, horizon):
+        super().__init__()
+        self.register_buffer('moments', reference.new_zeros(horizon, 2))
+
+    def coefficients(self):
+        return self.moments[:, 0] / (1. + self.moments[:, 1])
+
+    @torch.no_grad()
+    def center(self, stage, innovation, credit, sign_mean, coefficients):
+        centered = credit - coefficients[stage] * sign_mean
+        weight = innovation.square().sum(-1)
+        samples = torch.stack((weight * credit * sign_mean, weight * sign_mean.square(),
+                               weight * credit.square(), weight * centered.square()), dim=1)
+        # Avoid concurrent atomic writes into a stage when many rows share it.
+        membership = (torch.arange(len(coefficients), device=stage.device)[:, None] == stage).to(weight)
+        return centered, membership @ samples
+
+
 def new(cfg, base, horizon, uniform, device, policy_type=InformationExperts):
     torch.manual_seed(cfg['seed'])
     net = policy_type(LocationQueries(base),horizon,uniform,cfg).double().to(device)
+    if cfg.get('stage_credit_baseline') and not uniform:
+        net.routing_baseline = StageCreditBaseline(next(net.parameters()), horizon)
     groups = dict(design=net.design_parameters(), posterior=list(net.belief.parameters()))
     if not uniform:
         groups['router'] = list(net.router.parameters())
@@ -126,6 +153,10 @@ def update(net,cfg,opts,u,mode,device,micro):
     joint = u>cfg['uniform_updates']
     net.phase = 'joint' if joint else 'uniform'
     routed = joint and not net.uniform
+    baseline = getattr(net, 'routing_baseline', None) if routed else None
+    if baseline is not None:
+        coefficients = baseline.coefficients()
+        baseline_stats = coefficients.new_zeros(net.horizon, 4)
     progress = max(0,u-cfg['uniform_updates']-1)/max(1,cfg['joint_updates']-1)
     sigma = (1-progress)*cfg['router_sigma_start']+progress*cfg['router_sigma_end']
     stages = group_stages(cfg['seed']+701023*u,net.horizon,batch//group)
@@ -159,13 +190,19 @@ def update(net,cfg,opts,u,mode,device,micro):
             saturated += (score.detach() > math.log(.99*(contrasts+1))).sum().item()
         if routed:
             sampled=[stages[(i+j)//group] for j in range(n)]
-            credit=grouped_credit(net,path,eps,sigma,sampled,mode,neg)
             index=torch.tensor(sampled,device=device)
             rows=torch.arange(n,device=device)
+            innovation = eps[rows,index]
+            if baseline is None:
+                credit = grouped_credit(net,path,eps,sigma,sampled,mode,neg)
+            else:
+                raw, sign_mean = grouped_credit(net,path,eps,sigma,sampled,mode,neg,return_sign_mean=True)
+                credit, stats = baseline.center(index, innovation, raw, sign_mean, coefficients)
+                baseline_stats += stats
             state=torch.stack([r['inputs'].detach() for r in path['records']],1)[rows,index]
             net.router.requires_grad_(True)
             mean=net.router(state)
-            direction=eps[rows,index]*credit[:,None]*(net.horizon/sigma)
+            direction=innovation*credit[:,None]*(net.horizon/sigma)
             (-(mean*direction.detach()).sum()/batch).backward()
             net.router.requires_grad_(False)
         if task_update is not None:
@@ -188,11 +225,17 @@ def update(net,cfg,opts,u,mode,device,micro):
         params=opt.param_groups[0]['params']
         norms[name]=float(torch.nn.utils.clip_grad_norm_(params,cfg['group_gradient_cap'],error_if_nonfinite=True))
         opt.step()
+    if baseline is not None:
+        # Every microbatch in this logical update used the same past-only fit.
+        baseline.moments.add_(baseline_stats[:, :2])
     if u%cfg['decay_every']==0:
         for opt in opts.values():
             for g in opt.param_groups:
                 g['lr']*=cfg['lr_decay']
     row = dict(update=u,phase=net.phase,spce_or_ba=total,posterior_nll=nll,raw_gradient_norm=norms)
+    if baseline is not None and (u <= 5 or u % 25 == 0):
+        row['routing_baseline'] = dict(coefficients_used=coefficients.tolist(),
+                                       raw_and_centered_score_second_moments=(baseline_stats[:, 2:].sum(0)/batch).tolist())
     if broad_weight:
         row.update(posterior_on_policy_nll=nll, posterior_broad_nll=broad_nll,
                    posterior_nll=(1-broad_weight)*nll + broad_weight*broad_nll)

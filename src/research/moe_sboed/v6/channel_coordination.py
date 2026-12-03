@@ -34,14 +34,18 @@ def discrete_kl(log_p, log_q):
     return (log_p.exp() * (log_p-log_q)).sum(-1)
 
 
-def posterior_branch_credit(prefix, log_likelihoods):
+def posterior_branch_credit(prefix, log_likelihoods, *, return_sign_mean=False):
     """Rao–Blackwellized signed remaining sPCE gain; dimensions B x 2 x (K+1)."""
     log_prior = prefix.log_softmax(-1)
     joint = log_prior[:, None] + log_likelihoods
     log_branch = joint.logsumexp(-1).log_softmax(1)
     gain = discrete_kl(joint.log_softmax(-1), log_prior[:, None])
-    weighted = log_branch.exp()*gain
-    return weighted[:, 0]-weighted[:, 1]
+    probability = log_branch.exp()
+    weighted = probability * gain
+    credit = weighted[:, 0] - weighted[:, 1]
+    if return_sign_mean:
+        return credit, probability[:, 0] - probability[:, 1]
+    return credit
 
 
 class ChannelPolicy(nn.Module):
