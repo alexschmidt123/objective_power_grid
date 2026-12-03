@@ -23,9 +23,20 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4
 root="$HOME/objective_power_grid/experiments"
 bank="$root/_legacy_archive/temp_research_20261115/scratch_runs/moe_hec_v2_icml_20261109/evaluation"
 cfg=configs/moe_sboed/v6/collaborative_soft.yaml
+prior_seconds=0
+if [[ -n ${2:-} ]]; then
+    (( i >= 4 )) || exit 2
+    cfg=configs/moe_sboed/v6/collaborative_soft_ba_coverage.yaml
+    prior_id=$(cut -d';' -f1 "$2/array.job")
+    state=$(cat "$(cat "$2/full-$i")/status.json")
+    python3 -c 'import json,sys; assert json.loads(sys.argv[1])["status"]=="BA_validation_failed"' "$state"
+    prior_seconds=$(sacct -XnP -j "${prior_id}_$i" -o ElapsedRaw)
+    [[ $prior_seconds =~ ^[1-9][0-9]*$ ]] || exit 2
+    printf '%s %s\n' "${prior_id}_$i" "$prior_seconds" > "$campaign/prior-charge-$i"
+fi
 args=(--config "$cfg" --moe-sboed-v6 --collaborative-soft --method "$method" --horizon "$h" --estimator "$estimator" --experiments "$root" --bank-dir "$bank")
 bash run.sh "${args[@]}" --profile --receipt "$campaign/profile-$i"
-charged=$(( $(date +%s) - started ))
+charged=$(( $(date +%s) - started + prior_seconds ))
 # Fresh process and RNG state for training. Both processes use this one H100 allocation.
 python3 - "$campaign" "$i" "$charged" "$cfg" <<'PY'
 from pathlib import Path

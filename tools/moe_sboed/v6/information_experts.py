@@ -17,7 +17,7 @@ from src.research.location_evaluation import contrast_scores
 from src.research.moe_sboed.v6.information_experts import InformationExperts, LocationQueries, grouped_credit
 from src.research.moe_sboed.v6.information_training import prefix_scores, trajectory
 from tools.moe_sboed.v6.staged_deployment import route_noise
-from tools.moe_sboed.v6.staged_training import channel_bank, development, streams, useful
+from tools.moe_sboed.v6.staged_training import channel_bank, development, random_tokens, streams, useful
 
 CONFIG = Path('configs/moe_sboed/v6/prior_optimized_queries.yaml')
 
@@ -78,8 +78,34 @@ def posterior_loss(net, path):
     return ((steps/steps.sum())*nll).sum(-1).mean()
 
 
+@torch.no_grad()
+def broad_posterior_history(net, cfg, step, device):
+    generators = streams(device, cfg['posterior_broad_seed'] + cfg['seed'] + 100003 * step)
+    count = cfg['posterior_broad_batch']
+    truth = net.model.prior((count,), generators[0])
+    noise = torch.randn(count, net.horizon, net.model.obs_dim, device=device,
+                        dtype=truth.dtype, generator=generators[1])
+    tokens = random_tokens(net, truth, noise, generators[4])
+    net.calls['posterior_only_episodes'] += count
+    net.calls['posterior_only_simulator_interactions'] += count * net.horizon
+    return dict(truth=truth, tokens=tokens)
+
+
+def episode_counts(cfg, horizon, updates):
+    design = cfg['batch_size'] * updates
+    broad = cfg.get('posterior_broad_batch', 0) * updates
+    return dict(design_episodes=design, posterior_only_episodes=broad, episodes=design + broad,
+                observations=(design + broad) * horizon)
+
+
 def update(net,cfg,opts,u,mode,device,micro):
     batch = cfg['batch_size']
+    broad_weight = cfg.get('posterior_broad_loss_weight', 0.)
+    if cfg.get('posterior_broad_batch', 0):
+        if mode != 'variational_ba' or not 0 < broad_weight < 1:
+            raise ValueError('Broad posterior supervision requires BA and a valid mixture weight')
+    elif broad_weight:
+        raise ValueError('Broad posterior supervision requires fresh posterior-only histories')
     group = min(batch,cfg['credit_group'])
     if micro % group or batch % group:
         raise ValueError('Microbatch boundaries must preserve episode groups')
@@ -134,8 +160,12 @@ def update(net,cfg,opts,u,mode,device,micro):
         total+=score.detach().sum().item()/batch
         net.belief.requires_grad_(True)
         fit=posterior_loss(net,path)
-        (fit*n/batch).backward()
+        (fit*(1-broad_weight)*n/batch).backward()
         nll+=fit.detach().item()*n/batch
+    if broad_weight:
+        broad_fit = posterior_loss(net, broad_posterior_history(net, cfg, u, device))
+        (broad_weight * broad_fit).backward()
+        broad_nll = broad_fit.detach().item()
     task_stats = task_update.apply() if task_update is not None else None
     norms={}
     for name,opt in opts.items():
@@ -149,6 +179,9 @@ def update(net,cfg,opts,u,mode,device,micro):
             for g in opt.param_groups:
                 g['lr']*=cfg['lr_decay']
     row = dict(update=u,phase=net.phase,spce_or_ba=total,posterior_nll=nll,raw_gradient_norm=norms)
+    if broad_weight:
+        row.update(posterior_on_policy_nll=nll, posterior_broad_nll=broad_nll,
+                   posterior_nll=(1-broad_weight)*nll + broad_weight*broad_nll)
     if task_stats is not None:
         row['auxiliary'] = task_stats
     if log_saturation:
@@ -161,7 +194,7 @@ def clock():
     return time.monotonic()
 
 
-def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-specialization'):
+def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-specialization', additional_configs=()):
     ap=argparse.ArgumentParser()
     ap.add_argument('--horizon',choices=(15,30),type=int,required=True)
     routing = ap.add_mutually_exclusive_group()
@@ -179,12 +212,16 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
     ap.add_argument('--estimator',choices=('spce','variational_ba'),default='spce')
     args=ap.parse_args()
     if policy_type is not InformationExperts:
-        if args.config.resolve() != config.resolve():
-            ap.error(f'Select {config} for this policy')
+        allowed = {path.resolve() for path in (config, *additional_configs)}
+        if args.config.resolve() not in allowed:
+            ap.error(f'Unexpected config for this policy: {args.config}')
+        config = args.config
         if args.method is not None:
             args.uniform = args.method == 'moe-sboed-uniform'
     start=clock()
     cfg,base=configuration(config)
+    if args.estimator not in cfg.get('estimators', ('spce', 'variational_ba')):
+        ap.error(f'Unsupported estimator for {config}')
     net,opts=new(cfg,base,args.horizon,args.uniform,'cuda',policy_type)
     setup_seconds=clock()-start
     full=cfg['uniform_updates']+cfg['joint_updates']
@@ -230,7 +267,8 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
     longest=0.
     for u in range(1,full+1):
         if clock()-start+args.charged_seconds+longest+cfg['evaluation_reserve_seconds']>=cfg['max_allocation_seconds']:
-            save('status.json',dict(status='budget_stop',completed_updates=u-1,model_queries=dict(net.calls)))
+            save('status.json',dict(status='budget_stop',completed_updates=u-1,model_queries=dict(net.calls),
+                                    **episode_counts(cfg,args.horizon,u-1)))
             return
         tick=clock()
         row=update(net,cfg,opts,u,args.estimator,'cuda',chunks['joint' if u>cfg['uniform_updates'] else 'uniform'])
@@ -243,13 +281,14 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
             result=development(net,cfg,args.estimator)
             save(f'validation-{u}.json',result)
             if args.estimator=='variational_ba' and not useful(result,cfg):
-                save('status.json',dict(status='BA_validation_failed',completed_updates=u))
+                save('status.json',dict(status='BA_validation_failed',completed_updates=u,model_queries=dict(net.calls),
+                                        **episode_counts(cfg,args.horizon,u)))
                 return
         if u%100==0:
             torch.save(net.state_dict(),folder/'checkpoint.tmp')
             (folder/'checkpoint.tmp').replace(folder/'checkpoint.pt')
     offline=clock()-start
-    save('training.json',dict(seconds=offline,episodes=full*cfg['batch_size'],observations=full*cfg['batch_size']*args.horizon,
+    save('training.json',dict(seconds=offline,**episode_counts(cfg,args.horizon,full),
                              contrastive_likelihoods=full*cfg['batch_size']*args.horizon*(cfg['contrasts']+1) if args.estimator=='spce' else 0,
                              design_updates=full,posterior_updates=full,router_updates=0 if args.uniform else cfg['joint_updates'],
                              model_queries=dict(net.calls),peak_gpu_bytes=torch.cuda.max_memory_allocated()))

@@ -102,3 +102,37 @@ class CollaborativeTests(unittest.TestCase):
         update(b,self.cfg,ob,1,'spce','cpu',8)
         for k,p in a.state_dict().items():
             torch.testing.assert_close(p,b.state_dict()[k],rtol=1e-8,atol=1e-10)
+
+    def test_ba_posterior_coverage_isolation_and_accounting(self):
+        from tools.moe_sboed.v6.information_experts import broad_posterior_history, episode_counts
+        repair, _ = configuration(CONFIG.with_name('collaborative_soft_ba_coverage.yaml'))
+        original, _ = configuration(CONFIG)
+        for key in original.keys() - {'estimators'}:
+            self.assertEqual(original[key], repair[key])
+        self.assertEqual(episode_counts(repair,30,20000),
+                         dict(design_episodes=40_000_000,posterior_only_episodes=4_000_000,
+                              episodes=44_000_000,observations=1_320_000_000))
+        cfg = dict(repair, batch_size=8, credit_group=2, auxiliary_prefix_batch=12, posterior_broad_batch=4)
+        a, oa = self.build()
+        b, ob = self.build()
+        c, oc = self.build()
+        x = broad_posterior_history(c, cfg, 1, 'cpu')
+        y = broad_posterior_history(c, cfg, 2, 'cpu')
+        self.assertFalse(torch.equal(x['truth'], y['truth']))
+        self.assertFalse(x['tokens'].requires_grad)
+        row = update(a, cfg, oa, 1, 'variational_ba', 'cpu', 4)
+        update(b, self.cfg, ob, 1, 'variational_ba', 'cpu', 4)
+        update(c, cfg, oc, 1, 'variational_ba', 'cpu', 8)
+        self.assertEqual(a.calls['posterior_only_simulator_interactions'], 16)
+        self.assertEqual(row['posterior_nll'], .5*(row['posterior_broad_nll']+row['posterior_on_policy_nll']))
+        different_belief = False
+        for name, param in a.named_parameters():
+            old = dict(b.named_parameters())[name]
+            if name.startswith('belief.'):
+                different_belief |= not torch.equal(param, old)
+            else:
+                torch.testing.assert_close(param, old, rtol=0, atol=0)
+            torch.testing.assert_close(param, dict(c.named_parameters())[name], rtol=1e-8, atol=1e-10)
+        self.assertTrue(different_belief)
+        with self.assertRaises(ValueError):
+            update(a, cfg, oa, 2, 'spce', 'cpu', 8)
