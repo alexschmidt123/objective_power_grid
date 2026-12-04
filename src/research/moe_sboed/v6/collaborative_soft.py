@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .prospective_discrimination import design_information
 from .information_experts import EvidenceEncoder
 from .staged_information import CubatureBelief
 
@@ -43,6 +44,13 @@ class CollaborativeSoft(nn.Module):
         self.register_buffer('stages', torch.eye(horizon))
         probes = np.random.default_rng(cfg['hypothesis_seed']).standard_normal((16, 4))
         self.register_buffer('hypotheses', torch.from_numpy(probes))
+        self.prospective_discrimination = 'discrimination_noise_order' in cfg
+        if self.prospective_discrimination:
+            # Remove the retired label head after initialization to preserve shared seed draws.
+            self.task_heads[1] = nn.Identity()
+            nodes, weights = np.polynomial.hermite.hermgauss(cfg['discrimination_noise_order'])
+            self.register_buffer('aux_noise_nodes', torch.from_numpy(nodes * math.sqrt(2)))
+            self.register_buffer('aux_noise_weights', torch.from_numpy(weights / math.sqrt(math.pi)))
         self.initialization_receipt = dict(expert_seeds=cfg['expert_seeds'], inherited_checkpoints=0,
                                            hypothesis_seed=cfg['hypothesis_seed'])
 
@@ -96,13 +104,15 @@ class CollaborativeSoft(nn.Module):
         dx, dy = (sources[:,0] - sources[:,1]).unbind(-1)
         fine = torch.cat((center, torch.stack(((dx.square()-2)/math.sqrt(8), dx*dy/2,
                                                (dy.square()-2)/math.sqrt(8)), -1)), -1)
-        designs = torch.stack(path['actions'][:-1],1)[rows] if self.horizon > 1 else truth.new_empty(len(rows),0,2)
-        ys = torch.stack(path['observations'][:-1],1)[rows] if self.horizon > 1 else truth.new_empty(len(rows),0,1)
-        ll = self.model.log_channel(self.hypotheses[None,None], designs[:,:,None], ys[:,:,None])
-        mask = torch.arange(self.horizon-1,device=truth.device)[None] < stages[:,None]
-        prefix = (ll*mask[...,None]).sum(1)
-        discrimination = ((prefix[:,::2]-prefix[:,1::2])/stages.clamp_min(1)[:,None]/10).clamp(-5,5)
-        self.calls['auxiliary_hypothesis_likelihoods'] += ll.numel()
+        discrimination = None
+        if not self.prospective_discrimination:
+            designs = torch.stack(path['actions'][:-1],1)[rows] if self.horizon > 1 else truth.new_empty(len(rows),0,2)
+            ys = torch.stack(path['observations'][:-1],1)[rows] if self.horizon > 1 else truth.new_empty(len(rows),0,1)
+            ll = self.model.log_channel(self.hypotheses[None,None], designs[:,:,None], ys[:,:,None])
+            mask = torch.arange(self.horizon-1,device=truth.device)[None] < stages[:,None]
+            prefix = (ll*mask[...,None]).sum(1)
+            discrimination = ((prefix[:,::2]-prefix[:,1::2])/stages.clamp_min(1)[:,None]/10).clamp(-5,5)
+            self.calls['auxiliary_hypothesis_likelihoods'] += ll.numel()
         states = path['belief_states'][rows]
         gains = self.belief.log_density(states,truth[:, None])
         increments = gains.diff(dim=1, prepend=self.model.log_prior(truth)[:,None])
@@ -115,6 +125,12 @@ class CollaborativeSoft(nn.Module):
     def auxiliary_losses(self, path, rows, stages, discount):
         targets = self.task_targets(path, rows, stages, discount)
         encoded = torch.stack([r['encoded'].detach() for r in path['records']],1)[rows,stages]
-        predictions = [head(expert(encoded)) for expert,head in zip(self.experts,self.task_heads)]
+        features = [expert(encoded) for expert in self.experts]
+        predictions = [head(f) for head, f in zip(self.task_heads, features)]
         coarse = -(targets[0]*predictions[0].log_softmax(-1)).sum(-1).mean()
-        return torch.stack([coarse] + [F.mse_loss(y, t) for y,t in zip(predictions[1:],targets[1:])])
+        if self.prospective_discrimination:
+            discrimination = -design_information(self, features, path, rows, stages)
+        else:
+            discrimination = F.mse_loss(predictions[1], targets[1])
+        return torch.stack((coarse, discrimination, F.mse_loss(predictions[2], targets[2]),
+                            F.mse_loss(predictions[3], targets[3])))
