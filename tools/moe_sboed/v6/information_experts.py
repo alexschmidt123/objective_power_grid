@@ -159,7 +159,10 @@ def update(net,cfg,opts,u,mode,device,micro):
             saturated += (score.detach() > math.log(.99*(contrasts+1))).sum().item()
         if routed:
             sampled=[stages[(i+j)//group] for j in range(n)]
+            probes_before = net.calls.get('routing_probe_predictions', 0)
             credit=grouped_credit(net,path,eps,sigma,sampled,mode,neg)
+            if cfg.get('predictive_routing'):
+                net.calls['routing_probe_replay_predictions'] += net.calls['routing_probe_predictions'] - probes_before
             index=torch.tensor(sampled,device=device)
             rows=torch.arange(n,device=device)
             state=torch.stack([r['inputs'].detach() for r in path['records']],1)[rows,index]
@@ -300,7 +303,10 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
             with (folder/'learning.jsonl').open('a') as f:
                 f.write(json.dumps(row,allow_nan=False)+'\n')
         if u in validation_updates:
+            probes_before = net.calls.get('routing_probe_predictions', 0)
             result=development(net,validation_cfg,args.estimator)
+            if cfg.get('predictive_routing'):
+                net.calls['routing_probe_validation_predictions'] += net.calls['routing_probe_predictions'] - probes_before
             save(f'validation-{u}.json',result)
             if args.estimator=='variational_ba' and not useful(result,cfg):
                 save('status.json',dict(status='BA_validation_failed',completed_updates=u,model_queries=dict(net.calls),
@@ -322,6 +328,7 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
     statistics=[]
     rollout=scoring=0.
     net.phase='joint'
+    probes_before = net.calls.get('routing_probe_predictions', 0)
     with torch.inference_mode():
         for i in range(0,len(truth),16):
             tick=clock()
@@ -337,7 +344,9 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
     np.save(folder/'canonical_curves.npy',scores)
     np.save(folder/'gates_and_response_rms.npy',np.concatenate(statistics))
     save('evaluation.json',dict(eig=float(scores[:,-1].mean()),mcse=float(scores[:,-1].std(ddof=1)/math.sqrt(len(scores))),
-                                protocol=protocol,rollout_seconds=rollout,scoring_seconds=scoring,batch=16))
+                                protocol=protocol,rollout_seconds=rollout,scoring_seconds=scoring,batch=16,
+                                **({'routing_probe_predictions':net.calls['routing_probe_predictions']-probes_before}
+                                   if cfg.get('predictive_routing') else {})))
     save('status.json',dict(status='completed',completed_updates=full,wall_seconds=clock()-start))
 
 

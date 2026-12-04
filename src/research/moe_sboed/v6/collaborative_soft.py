@@ -35,6 +35,21 @@ class CollaborativeSoft(nn.Module):
         self.belief.encoder = EvidenceEncoder(3, cfg['posterior_width'])
         # Encoder, four expert outputs, joint belief mean/spread and remaining budget.
         self.router = nn.Sequential(nn.Linear(128 + 256 + 8 + 1, 64), nn.SiLU(), nn.Linear(64, 3))
+        self.predictive_routing = cfg.get('predictive_routing', False)
+        if self.predictive_routing:
+            # Neutral new input columns preserve the independently seeded reference router.
+            base = self.router[0]
+            extra = 4 * (model.design_dim + 1)
+            with torch.random.fork_rng(devices=[]):
+                expanded = nn.Linear(base.in_features + extra, base.out_features)
+            with torch.no_grad():
+                expanded.weight[:, :base.in_features].copy_(base.weight)
+                expanded.weight[:, base.in_features:].zero_()
+                expanded.bias.copy_(base.bias)
+            self.router[0] = expanded
+            uniform_probe = torch.full((1, 4), .25, dtype=torch.float64)
+            tilts = (torch.ones(4, 4, dtype=torch.float64) + torch.eye(4, dtype=torch.float64)) / 5
+            self.register_buffer('probe_weights', torch.cat((uniform_probe, tilts)))
         nn.init.zeros_(self.router[-1].weight)
         nn.init.zeros_(self.router[-1].bias)
         self.router.requires_grad_(False)
@@ -58,6 +73,22 @@ class CollaborativeSoft(nn.Module):
         _, updated = self.belief.encoder(token[:, None], hidden[None].contiguous())
         return torch.cat((prefix, token[:, None]), 1), updated[0]
 
+    def predictive_probe_features(self, features, nodes, weights, history):
+        """Compare four soft tilts to uniform under the current belief and Gaussian likelihood."""
+        slots = self.probe_weights[None, :, :, None] * features[:, None]
+        designs = self.model.feasible(self.head(slots.flatten(2)), history)
+        pred = self.model.mean(nodes[:, None], designs[:, :, None])
+        w = weights[:, None]
+        center = (w * pred).sum(2, keepdim=True)
+        # For equal Gaussian observation covariance sigma^2 I, this is the
+        # cubature expectation of pairwise predictive KL, not conditional EIG.
+        pairwise_kl = (w * (pred-center).square()).sum((2,3)) / self.model.sigma**2
+        shifts = (designs[:, 1:] - designs[:, :1]) / self.model.benchmark.action_scale
+        contrast = pairwise_kl.log1p()
+        differences = contrast[:, 1:] - contrast[:, :1]
+        self.calls['routing_probe_predictions'] += pred.shape[0] * pred.shape[1] * pred.shape[2]
+        return torch.cat((shifts, differences.unsqueeze(-1)), -1).flatten(1)
+
     def step(self, state, history, t, eps=None, sigma=0., intervention=None, force_uniform=False):
         prefix, hidden = state
         batch = len(hidden)
@@ -78,6 +109,9 @@ class CollaborativeSoft(nn.Module):
         if self.phase == 'joint' and not (self.uniform or force_uniform):
             if eps is None or sigma <= 0:
                 raise ValueError("Stochastic routing requires explicit innovations and positive SD")
+            if self.predictive_routing:
+                probes = self.predictive_probe_features(features, nodes, weights, history)
+                inputs = torch.cat((inputs, probes), -1)
             gates = ((self.router(inputs) + sigma*eps) @ self.basis.T).softmax(-1)
         if intervention is not None:
             gates = intervention(gates)

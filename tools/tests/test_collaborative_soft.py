@@ -188,3 +188,58 @@ class CollaborativeTests(unittest.TestCase):
             self.assertEqual(changed, not uniform)
             self.assertEqual('router' in row['raw_gradient_norm'],not uniform)
             self.assertEqual(net.calls['router_replay_likelihoods']>0, not uniform)
+
+    def test_soft_routing_probes_and_predictive_kl(self):
+        cfg,base = configuration(CONFIG.with_name('collaborative_soft_t30_predictive_routing_8k.yaml'))
+        parent,_ = configuration(CONFIG.with_name('collaborative_soft_t30_expert_tasks_8k.yaml'))
+        self.assertEqual(dict(parent,predictive_routing=True),cfg)
+        ref,_ = new(parent,base,3,False,'cpu',CollaborativeSoft)
+        net,_ = new(cfg,base,3,False,'cpu',CollaborativeSoft)
+        for key,p in ref.named_parameters():
+            actual=dict(net.named_parameters())[key]
+            if key=='router.0.weight':
+                self.assertTrue((actual[:,p.shape[1]:]==0).all())
+                actual=actual[:,:p.shape[1]]
+            torch.testing.assert_close(p,actual,rtol=0,atol=0)
+        x=torch.randn(2,4,64,dtype=torch.double,requires_grad=True)
+        nodes=torch.randn(2,5,4,dtype=torch.double,requires_grad=True)
+        w=torch.randn(2,5,1,dtype=torch.double).softmax(1)
+        probe=net.predictive_probe_features(x,nodes,w,[]).reshape(2,4,3)
+        designs=[]; kl=[]
+        for g in net.probe_weights:
+            self.assertTrue((g>0).all());self.assertAlmostEqual(float(g.sum()),1)
+            a=net.model.feasible(net.head((x*g[None,:,None]).flatten(1)),[])
+            mu=net.model.mean(nodes,a[:,None])
+            pair=(mu[:,:,None]-mu[:,None,:]).square().sum(-1)/(2*net.model.sigma**2)
+            kl.append((pair*w*w.transpose(1,2)).sum((1,2)))
+            designs.append(a)
+        for j in range(4):
+            torch.testing.assert_close(probe[:,j,:2],(designs[j+1]-designs[0])/net.model.benchmark.action_scale)
+            torch.testing.assert_close(probe[:,j,2],kl[j+1].log1p()-kl[0].log1p())
+        grads=torch.autograd.grad(probe.square().sum(),(x,nodes))
+        self.assertTrue(all(torch.isfinite(g).all() and g.abs().max()>0 for g in grads))
+        self.assertEqual(net.calls['routing_probe_predictions'],50)
+
+    def test_soft_routing_probe_training_and_uniform_control(self):
+        cfg,base=configuration(CONFIG.with_name('collaborative_soft_t30_predictive_routing_8k.yaml'))
+        cfg.update(batch_size=8,credit_group=2,contrasts=16,auxiliary_prefix_batch=12)
+        for uniform in (False,True):
+            net,opts=new(cfg,base,4,uniform,'cpu',CollaborativeSoft)
+            ref,orig=new(dict(cfg,predictive_routing=False),base,4,uniform,'cpu',CollaborativeSoft)
+            for step in (1,2,3):
+                row=update(net,cfg,opts,step,'spce','cpu',4)
+                other=update(ref,cfg,orig,step,'spce','cpu',4)
+                self.assertEqual(row['training_contrasts'],16)
+                if step==1 or uniform:
+                    self.assertAlmostEqual(row['spce_or_ba'],other['spce_or_ba'],places=10)
+            if uniform:
+                self.assertEqual(net.calls['routing_probe_predictions'],0)
+                for name,p in net.named_parameters():
+                    if not name.startswith('router.'):
+                        torch.testing.assert_close(p,dict(ref.named_parameters())[name],rtol=0,atol=0)
+            else:
+                factual=3*8*5*(8+3*64)
+                self.assertEqual(net.calls['routing_probe_predictions']-net.calls['routing_probe_replay_predictions'],factual)
+                self.assertGreater(net.calls['routing_probe_replay_predictions'],0)
+                self.assertEqual(net.calls['router_replay_likelihoods'],ref.calls['router_replay_likelihoods'])
+                self.assertGreater(net.router[0].weight[:,-12:].abs().max().item(),0.)
