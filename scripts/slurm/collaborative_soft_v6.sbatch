@@ -28,8 +28,8 @@ if [[ ${2:-} == --joint8k ]]; then
     [[ $i == 2 || $i == 3 ]] || exit 2
     cfg=configs/moe_sboed/v6/collaborative_soft_t30_joint8k.yaml
 elif [[ ${2:-} == --predictive-routing ]]; then
-    [[ $i == 2 ]] || exit 2
-    cfg=configs/moe_sboed/v6/collaborative_soft_t30_predictive_routing_8k.yaml
+    [[ $i == 0 || $i == 1 || $i == 2 ]] || exit 2
+    cfg="configs/moe_sboed/v6/collaborative_soft_t${h}_predictive_routing_8k.yaml"
 elif [[ ${2:-} == --expert-tasks-8k ]]; then
     [[ $i == 2 || $i == 3 ]] || exit 2
     cfg=configs/moe_sboed/v6/collaborative_soft_t30_expert_tasks_8k.yaml
