@@ -19,6 +19,8 @@ class TaskUpdate:
         self.rows = torch.randint(cfg['batch_size'], (self.count,), generator=rng)
         self.stages = torch.randint(net.horizon, (self.count,), generator=rng)
         self.parameters = list(net.experts.parameters()) + list(net.task_heads.parameters())
+        if net.use_expert_reads:
+            self.parameters.extend(net.encoder.query.parameters())
         self.gradients = [torch.zeros_like(p) for p in self.parameters]
         self.losses = self.gradients[0].new_zeros(4)
 
@@ -62,5 +64,6 @@ if __name__ == '__main__':
          additional_configs=(CONFIG.with_name('collaborative_soft_ba_coverage.yaml'),
                              CONFIG.with_name('collaborative_soft_t30_joint8k.yaml'),
                              CONFIG.with_name('collaborative_soft_t15_single_phase_8k.yaml'),
+                             CONFIG.with_name('collaborative_soft_t30_expert_history_reads_8k.yaml'),
                              CONFIG.with_name('collaborative_soft_t30_expert_tasks_8k.yaml'),
                              CONFIG.with_name('collaborative_soft_t30_single_phase_8k.yaml')))

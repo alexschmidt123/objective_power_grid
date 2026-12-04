@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .expert_history_reads import ExpertHistoryReads
 from .information_experts import EvidenceEncoder
 from .staged_information import CubatureBelief
 
@@ -46,28 +47,43 @@ class CollaborativeSoft(nn.Module):
         self.initialization_receipt = dict(expert_seeds=cfg['expert_seeds'], inherited_checkpoints=0,
                                            hypothesis_seed=cfg['hypothesis_seed'])
 
+        self.use_expert_reads = 'expert_history_token_width' in cfg
+        if self.use_expert_reads:
+            # Preserve the parent's random initialization for all common modules.
+            self.encoder = ExpertHistoryReads(model.design_dim + model.obs_dim,
+                                              cfg['expert_history_token_width'], horizon,
+                                              128, cfg['expert_seeds'])
+
     def design_parameters(self):
         return [p for n, p in self.named_parameters() if not n.startswith(('belief.', 'router.'))]
 
     def initial(self, batch):
         ref = self.head[0].weight
-        return ref.new_zeros(batch, 0, 3), ref.new_zeros(batch, self.belief.encoder.hidden_size)
+        prefix = self.encoder.initial(batch) if self.use_expert_reads else ref.new_zeros(batch, 0, 3)
+        return prefix, ref.new_zeros(batch, self.belief.encoder.hidden_size)
 
     def observe(self, state, token):
         prefix, hidden = state
         _, updated = self.belief.encoder(token[:, None], hidden[None].contiguous())
+        if self.use_expert_reads:
+            return self.encoder.append(prefix, token), updated[0]
         return torch.cat((prefix, token[:, None]), 1), updated[0]
 
     def step(self, state, history, t, eps=None, sigma=0., intervention=None, force_uniform=False):
         prefix, hidden = state
         batch = len(hidden)
-        # Match the parent's raw, zero-padded design and observation blocks.
-        padded = F.pad(prefix, (0, 0, 0, self.horizon-1-t))
-        x = torch.cat((self.stages[t].expand(batch,-1),
-                       padded[:,:,:2].flatten(1) * self.model.benchmark.action_scale,
-                       padded[:,:,2] * self.model.benchmark.obs_scale), -1)
-        encoded = self.encoder(x)
-        features = torch.stack([expert(encoded) for expert in self.experts], 1)
+        if self.use_expert_reads:
+            reads = self.encoder.read(prefix, self.stages[t].expand(batch, -1))
+            encoded = reads.mean(1)
+            features = torch.stack([expert(x) for expert, x in zip(self.experts, reads.unbind(1))], 1)
+        else:
+            # Match the parent's raw, zero-padded design and observation blocks.
+            padded = F.pad(prefix, (0, 0, 0, self.horizon-1-t))
+            x = torch.cat((self.stages[t].expand(batch,-1),
+                           padded[:,:,:2].flatten(1) * self.model.benchmark.action_scale,
+                           padded[:,:,2] * self.model.benchmark.obs_scale), -1)
+            encoded = self.encoder(x)
+            features = torch.stack([expert(encoded) for expert in self.experts], 1)
         nodes, lw = self.belief.integration(hidden, t)
         weights = lw.exp()[..., None]
         mean = (nodes * weights).sum(1)
@@ -114,7 +130,12 @@ class CollaborativeSoft(nn.Module):
 
     def auxiliary_losses(self, path, rows, stages, discount):
         targets = self.task_targets(path, rows, stages, discount)
-        encoded = torch.stack([r['encoded'].detach() for r in path['records']],1)[rows,stages]
-        predictions = [head(expert(encoded)) for expert,head in zip(self.experts,self.task_heads)]
+        if self.use_expert_reads:
+            reads = self.encoder.private_inputs(path['tokens'][rows], stages, self.stages[stages])
+            expert_inputs = reads.unbind(1)
+        else:
+            encoded = torch.stack([r['encoded'].detach() for r in path['records']], 1)[rows, stages]
+            expert_inputs = [encoded] * len(self.experts)
+        predictions = [head(expert(x)) for head, expert, x in zip(self.task_heads, self.experts, expert_inputs)]
         coarse = -(targets[0]*predictions[0].log_softmax(-1)).sum(-1).mean()
         return torch.stack([coarse] + [F.mse_loss(y, t) for y,t in zip(predictions[1:],targets[1:])])
