@@ -55,18 +55,34 @@ def group_stages(seed, horizon, count):
 def terminal_design_score(net, path, mode, negatives):
     if mode == 'variational_ba':
         return prefix_scores(net, path, mode)[:, -1]
-    if mode != 'spce' or negatives is None or negatives.size(1) == 0:
+    if mode != 'spce':
+        raise ValueError('Unsupported terminal design estimator')
+    return spce_design_scores(net, path, negatives)[0]
+
+
+def spce_design_scores(net, path, negatives, prefix_stage=None):
+    """Score the terminal and optional prefix using one contrast set and likelihood pass."""
+    if negatives is None or negatives.size(1) == 0:
         raise ValueError('Terminal sPCE requires prior contrasts')
+    if prefix_stage is not None and not 0 < prefix_stage < len(path['actions']):
+        raise ValueError('Design prefix must be strictly inside the trajectory')
     particles = torch.cat((path['truth'][:, None], negatives), 1)
     def relative_likelihood(x, y):
         means = net.model.mean(particles, x[:, None])
         ll = net.model.benchmark.log_likelihood(y[:, None], means)
         return ll[:, 1:] - ll[:, :1]
+    def score_from_relative(relative):
+        log_odds = relative.logsumexp(-1)
+        return math.log(particles.size(1)) - torch.logaddexp(torch.zeros_like(log_odds), log_odds)
+
     relative = 0.
-    for x, y in zip(path['actions'], path['observations']):
+    prefix = None
+    for t, (x, y) in enumerate(zip(path['actions'], path['observations']), start=1):
         relative = relative + checkpoint(relative_likelihood, x, y, use_reentrant=False)
-    log_odds = relative.logsumexp(-1)
-    return math.log(particles.size(1)) - torch.logaddexp(torch.zeros_like(log_odds), log_odds)
+        if t == prefix_stage:
+            prefix = score_from_relative(relative)
+    return score_from_relative(relative), prefix
+
 
 
 def posterior_loss(net, path):
@@ -112,6 +128,13 @@ def direct_likelihood_count(cfg, horizon, updates):
 
 
 def update(net,cfg,opts,u,mode,device,micro):
+    prefix_stage = cfg.get('design_prefix_stage')
+    prefix_weight = cfg.get('design_prefix_weight', 0.)
+    if prefix_stage is not None or prefix_weight:
+        if (mode != 'spce' or prefix_stage is None or not 0 < prefix_stage < net.horizon
+                or not 0 < prefix_weight < 1):
+            raise ValueError('A weighted prefix requires sPCE, an interior stage and a weight in (0,1)')
+    prefix_total = 0.
     batch = cfg['batch_size']
     broad_weight = cfg.get('posterior_broad_loss_weight', 0.)
     if cfg.get('posterior_broad_batch', 0):
@@ -152,7 +175,12 @@ def update(net,cfg,opts,u,mode,device,micro):
         net.belief.requires_grad_(False)
         net.router.requires_grad_(False)
         path=trajectory(net,theta,noise,eps,sigma)
-        score=terminal_design_score(net,path,mode,neg)
+        if prefix_stage is None:
+            score = design_objective = terminal_design_score(net, path, mode, neg)
+        else:
+            score, prefix = spce_design_scores(net, path, neg, prefix_stage)
+            design_objective = (1 - prefix_weight) * score + prefix_weight * prefix
+            prefix_total += prefix.detach().sum().item() / batch
         if log_saturation:
             # Under the training contrast set, exp(score) / (L+1) is the
             # normalized likelihood of the true particle at the terminal stage.
@@ -170,7 +198,7 @@ def update(net,cfg,opts,u,mode,device,micro):
             net.router.requires_grad_(False)
         if task_update is not None:
             task_update.accumulate(path, i)
-        (-score.sum()/batch).backward()
+        (-design_objective.sum()/batch).backward()
         total+=score.detach().sum().item()/batch
         net.belief.requires_grad_(True)
         fit=posterior_loss(net,path)
@@ -193,6 +221,9 @@ def update(net,cfg,opts,u,mode,device,micro):
             for g in opt.param_groups:
                 g['lr']*=cfg['lr_decay']
     row = dict(update=u,phase=net.phase,spce_or_ba=total,posterior_nll=nll,raw_gradient_norm=norms)
+    if prefix_stage is not None:
+        row['prefix_spce'] = prefix_total
+        row['design_objective'] = (1 - prefix_weight) * total + prefix_weight * prefix_total
     if broad_weight:
         row.update(posterior_on_policy_nll=nll, posterior_broad_nll=broad_nll,
                    posterior_nll=(1-broad_weight)*nll + broad_weight*broad_nll)
