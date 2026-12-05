@@ -111,6 +111,21 @@ def direct_likelihood_count(cfg, horizon, updates):
     return cfg['batch_size'] * horizon * particles
 
 
+@torch.no_grad()
+def combine_router_gradients(router, replay_grads, log_components):
+    """Average both full-batch loss gradients before the original clipping and Adam step."""
+    params = tuple(router.parameters())
+    stats = {}
+    if log_components:
+        pathwise = torch.cat([p.grad.flatten() for p in params])
+        replay = torch.cat([g.flatten() for g in replay_grads])
+        stats = dict(pathwise_norm=float(pathwise.norm()), replay_norm=float(replay.norm()),
+                     dot_product=float(torch.dot(pathwise, replay)))
+    for p, replay_grad in zip(params, replay_grads):
+        p.grad.lerp_(replay_grad, 0.5)
+    return stats
+
+
 def update(net,cfg,opts,u,mode,device,micro):
     batch = cfg['batch_size']
     broad_weight = cfg.get('posterior_broad_loss_weight', 0.)
@@ -126,6 +141,8 @@ def update(net,cfg,opts,u,mode,device,micro):
     joint = u>cfg['uniform_updates']
     net.phase = 'joint' if joint else 'uniform'
     routed = joint and not net.uniform
+    blended = routed and cfg.get('router_gradient') == 'equal_replay_pathwise'
+    replay_grads = [torch.zeros_like(p) for p in net.router.parameters()] if blended else None
     progress = max(0,u-cfg['uniform_updates']-1)/max(1,cfg['joint_updates']-1)
     sigma = (1-progress)*cfg['router_sigma_start']+progress*cfg['router_sigma_end']
     stages = group_stages(cfg['seed']+701023*u,net.horizon,batch//group)
@@ -150,7 +167,9 @@ def update(net,cfg,opts,u,mode,device,micro):
             draws.append((theta,noise,eps,neg))
         theta,noise,eps,neg = [torch.cat(v) if v[0] is not None else None for v in zip(*draws)]
         net.belief.requires_grad_(False)
-        net.router.requires_grad_(False)
+        # In the blended run the existing terminal backward also differentiates
+        # the stochastic gate, including its dependence on all evolving histories.
+        net.router.requires_grad_(blended)
         path=trajectory(net,theta,noise,eps,sigma)
         score=terminal_design_score(net,path,mode,neg)
         if log_saturation:
@@ -166,11 +185,19 @@ def update(net,cfg,opts,u,mode,device,micro):
             net.router.requires_grad_(True)
             mean=net.router(state)
             direction=eps[rows,index]*credit[:,None]*(net.horizon/sigma)
-            (-(mean*direction.detach()).sum()/batch).backward()
-            net.router.requires_grad_(False)
+            replay_loss = -(mean * direction.detach()).sum() / batch
+            if blended:
+                grads = torch.autograd.grad(replay_loss, tuple(net.router.parameters()))
+                for acc, grad in zip(replay_grads, grads):
+                    acc.add_(grad)
+            else:
+                replay_loss.backward()
+                net.router.requires_grad_(False)
         if task_update is not None:
             task_update.accumulate(path, i)
         (-score.sum()/batch).backward()
+        if blended:
+            net.router.requires_grad_(False)
         total+=score.detach().sum().item()/batch
         net.belief.requires_grad_(True)
         fit=posterior_loss(net,path)
@@ -181,6 +208,9 @@ def update(net,cfg,opts,u,mode,device,micro):
         (broad_weight * broad_fit).backward()
         broad_nll = broad_fit.detach().item()
     task_stats = task_update.apply() if task_update is not None else None
+    router_components = {}
+    if blended:
+        router_components = combine_router_gradients(net.router, replay_grads, u <= 5 or u % 25 == 0)
     norms={}
     for name,opt in opts.items():
         if name=='router' and not routed:
@@ -193,6 +223,8 @@ def update(net,cfg,opts,u,mode,device,micro):
             for g in opt.param_groups:
                 g['lr']*=cfg['lr_decay']
     row = dict(update=u,phase=net.phase,spce_or_ba=total,posterior_nll=nll,raw_gradient_norm=norms)
+    if router_components:
+        row['router_components'] = router_components
     if broad_weight:
         row.update(posterior_on_policy_nll=nll, posterior_broad_nll=broad_nll,
                    posterior_nll=(1-broad_weight)*nll + broad_weight*broad_nll)
