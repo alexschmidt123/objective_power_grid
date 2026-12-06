@@ -35,6 +35,13 @@ def guard(argv):
  if cfgpath and Path(cfgpath).is_file():
   cfg=yaml.safe_load(Path(cfgpath).read_text()) or {}
   if cfg.get('project_scope')=='LEGACY_EXCLUDED_FROM_CURRENT_PROJECT':raise LegacyExcluded('Historical configuration is archived, not an active project workflow: '+cfgpath)
+ if '--moe-sboed-v7' in argv:
+  if '--help' in argv:return True
+  if cfg.get('implementation')!='moe_sboed_v7' or cfg.get('system')!='location_finding':
+   raise ValueError('V7 requires its location-finding strategy configuration')
+  if value(argv,'--method') not in ('moe-sboed','moe-sboed-uniform'):
+   raise ValueError('Select learned or independently trained uniform V7')
+  return True
  if '--moe-sboed-v6' in argv:
   if cfg.get('implementation')!='moe_sboed_v6' or cfg.get('system')!='location_finding':
    raise ValueError('V6 requires its explicit location configuration')

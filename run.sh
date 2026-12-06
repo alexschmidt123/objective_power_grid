@@ -171,6 +171,9 @@ for _scope_arg in "${_scope_args[@]}"; do
     if [[ "$_scope_arg" == "--location-baselines" ]]; then
         exec python3 -m src.research.location_baseline_study "${_scope_args[@]}"
     fi
+    if [[ "$_scope_arg" == "--moe-sboed-v7" ]]; then
+        exec python3 -m tools.moe_sboed.v7.train "${_scope_args[@]}"
+    fi
     if [[ "$_scope_arg" == "--moe-sboed-v6" ]]; then
         for arg in "${_scope_args[@]}"; do
             if [[ "$arg" == "--collaborative-soft" ]]; then

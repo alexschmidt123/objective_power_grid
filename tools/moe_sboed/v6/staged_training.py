@@ -150,12 +150,12 @@ def new(cfg,base,h,uniform,device):
     return net,opts
 
 @torch.no_grad()
-def development(net,c,mode):
+def development(net,c,mode,policy_noise=route_noise):
     dev=next(net.parameters()).device
     gs=streams(dev,c['validation_seed'])
     n=c['validation_cases'];m=net.model
     th=m.prior((n,),gs[0]);noise=torch.randn(n,net.horizon,m.obs_dim,generator=gs[1],device=dev,dtype=th.dtype)
-    eps=route_noise(c['validation_seed']+1,0,n,net.horizon,dev)
+    eps=policy_noise(c['validation_seed']+1,0,n,net.horizon,dev)
     p=trajectory(net,th,noise,eps,c['deployment_sigma'])
     common=random_tokens(net,th,noise,gs[4])
     result={}

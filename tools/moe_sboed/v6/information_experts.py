@@ -242,7 +242,8 @@ def clock():
     return time.monotonic()
 
 
-def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-specialization', additional_configs=()):
+def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-specialization', additional_configs=(),
+         *, make_policy=new, train_update=update, policy_noise=route_noise):
     ap=argparse.ArgumentParser()
     ap.add_argument('--horizon',choices=(15,30),type=int,required=True)
     routing = ap.add_mutually_exclusive_group()
@@ -272,7 +273,7 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
         ap.error(f'Unsupported horizon for {config}')
     if args.estimator not in cfg.get('estimators', ('spce', 'variational_ba')):
         ap.error(f'Unsupported estimator for {config}')
-    net,opts=new(cfg,base,args.horizon,args.uniform,'cuda',policy_type)
+    net,opts=make_policy(cfg,base,args.horizon,args.uniform,'cuda',policy_type)
     setup_seconds=clock()-start
     full=cfg['uniform_updates']+cfg['joint_updates']
     method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
@@ -283,6 +284,7 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
         (folder/name).write_text(json.dumps(data,indent=2,allow_nan=False)+'\n')
     (folder/'config.yaml').write_bytes(config.read_bytes())
     save('manifest.json',dict(method=method,estimator=args.estimator,horizon=args.horizon,seed=cfg['seed'],
+                              implementation=cfg.get('implementation'), total_parameters=sum(p.numel() for p in net.parameters()),
                               initialization=net.initialization_receipt, setup_seconds=setup_seconds,
                               parameters={n:sum(p.numel() for p in m.parameters()) for n,m in net.named_children()},
                               gpu=torch.cuda.get_device_name(),dtype='float64',prior_allocation_seconds=args.charged_seconds))
@@ -293,18 +295,19 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
         for phase,u in [('uniform',1),('joint',cfg['uniform_updates']+1)]:
             if cfg[phase+'_updates'] == 0:
                 continue
-            for micro in (2000,1000,500,200,100):
+            chunks_to_try = cfg.get('profile_microbatches', (2000,1000,500,200,100))
+            for micro in chunks_to_try:
                 try:
                     times=[]
                     for k in range(3):
                         tick=clock()
-                        update(net,cfg,opts,u+k,args.estimator,'cuda',micro)
+                        train_update(net,cfg,opts,u+k,args.estimator,'cuda',micro)
                         times.append(clock()-tick)
                     chunks[phase]=micro
                     timings[phase]=times
                     break
                 except torch.cuda.OutOfMemoryError:
-                    if micro==100:
+                    if micro==chunks_to_try[-1]:
                         raise
                     for opt in opts.values():
                         opt.zero_grad(set_to_none=True)
@@ -325,14 +328,14 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
                                     **episode_counts(cfg,args.horizon,u-1)))
             return
         tick=clock()
-        row=update(net,cfg,opts,u,args.estimator,'cuda',chunks['joint' if u>cfg['uniform_updates'] else 'uniform'])
+        row=train_update(net,cfg,opts,u,args.estimator,'cuda',chunks['joint' if u>cfg['uniform_updates'] else 'uniform'])
         row['seconds']=clock()-tick
         longest=max(longest,row['seconds'])
         if u<=5 or u%25==0:
             with (folder/'learning.jsonl').open('a') as f:
                 f.write(json.dumps(row,allow_nan=False)+'\n')
         if u in validation_updates:
-            result=development(net,validation_cfg,args.estimator)
+            result=development(net,validation_cfg,args.estimator,policy_noise=policy_noise)
             save(f'validation-{u}.json',result)
             if args.estimator=='variational_ba' and not useful(result,cfg):
                 save('status.json',dict(status='BA_validation_failed',completed_updates=u,model_queries=dict(net.calls),
@@ -350,6 +353,7 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
     truth,noise,bank=[torch.as_tensor(x,device='cuda',dtype=torch.float64) for x in arrays]
     if (len(truth),len(bank))!=(2000,1000000):
         raise ValueError('Incompatible evaluation draws')
+    calls_before_evaluation = dict(net.calls)
     curves=[]
     statistics=[]
     rollout=scoring=0.
@@ -357,7 +361,7 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
     with torch.inference_mode():
         for i in range(0,len(truth),16):
             tick=clock()
-            eps=route_noise(cfg['deployment_seed'],i,16,args.horizon,'cuda')
+            eps=policy_noise(cfg['deployment_seed'],i,16,args.horizon,'cuda')
             path=trajectory(net,truth[i:i+16],noise[i:i+16,:args.horizon],eps,cfg['deployment_sigma'])
             rollout+=clock()-tick
             statistics.append(torch.stack([torch.cat((r['g'],torch.stack(
@@ -369,7 +373,9 @@ def main(config=CONFIG, policy_type=InformationExperts, route_flag='--routing-sp
     np.save(folder/'canonical_curves.npy',scores)
     np.save(folder/'gates_and_response_rms.npy',np.concatenate(statistics))
     save('evaluation.json',dict(eig=float(scores[:,-1].mean()),mcse=float(scores[:,-1].std(ddof=1)/math.sqrt(len(scores))),
-                                protocol=protocol,rollout_seconds=rollout,scoring_seconds=scoring,batch=16))
+                                protocol=protocol,rollout_seconds=rollout,scoring_seconds=scoring,batch=16,
+                                rollout_queries={key: value - calls_before_evaluation.get(key, 0)
+                                                for key, value in net.calls.items()}))
     save('status.json',dict(status='completed',completed_updates=full,wall_seconds=clock()-start))
 
 
