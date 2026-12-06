@@ -357,7 +357,7 @@ class InformationExperts(nn.Module):
 
 
 @torch.no_grad()
-def grouped_credit(net,path,eps,sigma,stages,mode,negatives):
+def grouped_credit(net,path,eps,sigma,stages,mode,negatives,*,remaining_entropy=False):
     """Vectorize independent stage choices. Evaluate alternate actions only on active suffixes."""
     from .channel_coordination import posterior_branch_credit
     theta=path['truth']
@@ -391,7 +391,9 @@ def grouped_credit(net,path,eps,sigma,stages,mode,negatives):
         state=net.observe(state,net.model.token(other,y))
     pair=torch.stack((positive,negative),1)
     if mode=='spce':
-        return posterior_branch_credit(prefix,pair)
+        return posterior_branch_credit(prefix,pair,remaining_entropy=remaining_entropy)
+    if remaining_entropy:
+        raise ValueError('Remaining particle entropy requires the finite sPCE contrast set')
     stage=stage.to(device)
     rows=torch.arange(len(theta),device=device)
     base=torch.where(stage==0,net.model.log_prior(theta),

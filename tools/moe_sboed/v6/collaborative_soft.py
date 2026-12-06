@@ -64,4 +64,5 @@ if __name__ == '__main__':
                              CONFIG.with_name('collaborative_soft_t15_single_phase_8k.yaml'),
                              CONFIG.with_name('collaborative_soft_t30_expert_tasks_8k.yaml'),
                              CONFIG.with_name('collaborative_soft_t30_prefix15_8k.yaml'),
+                             CONFIG.with_name('collaborative_soft_t30_remaining_entropy_8k.yaml'),
                              CONFIG.with_name('collaborative_soft_t30_single_phase_8k.yaml')))

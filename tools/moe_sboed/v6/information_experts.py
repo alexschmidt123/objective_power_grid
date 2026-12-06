@@ -187,7 +187,8 @@ def update(net,cfg,opts,u,mode,device,micro):
             saturated += (score.detach() > math.log(.99*(contrasts+1))).sum().item()
         if routed:
             sampled=[stages[(i+j)//group] for j in range(n)]
-            credit=grouped_credit(net,path,eps,sigma,sampled,mode,neg)
+            credit=grouped_credit(net,path,eps,sigma,sampled,mode,neg,
+                                  remaining_entropy=cfg.get('router_remaining_entropy', False))
             index=torch.tensor(sampled,device=device)
             rows=torch.arange(n,device=device)
             state=torch.stack([r['inputs'].detach() for r in path['records']],1)[rows,index]

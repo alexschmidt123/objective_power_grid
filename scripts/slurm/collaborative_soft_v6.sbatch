@@ -27,6 +27,9 @@ prior_seconds=0
 if [[ ${2:-} == --joint8k ]]; then
     [[ $i == 2 || $i == 3 ]] || exit 2
     cfg=configs/moe_sboed/v6/collaborative_soft_t30_joint8k.yaml
+elif [[ ${2:-} == --remaining-entropy ]]; then
+    [[ $i == 2 ]] || exit 2
+    cfg=configs/moe_sboed/v6/collaborative_soft_t30_remaining_entropy_8k.yaml
 elif [[ ${2:-} == --prefix15 ]]; then
     [[ $i == 2 || $i == 3 ]] || exit 2
     cfg=configs/moe_sboed/v6/collaborative_soft_t30_prefix15_8k.yaml
