@@ -1,8 +1,14 @@
+import json
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 import unittest
 
 import torch
 
+from tools.moe_sboed.v6 import native_collaborative as driver
 from src.research.moe_sboed.v6.native_collaborative import prefix_input
 from tools.moe_sboed.v6.native_collaborative import build, digest, settings, train, validate, rollout, deployment_noise
 
@@ -55,6 +61,38 @@ class NativeCollaborativeTests(unittest.TestCase):
                         for name in ('on_policy','common'):
                             self.assertTrue(torch.isfinite(torch.tensor(result[name]['gain'])).all())
 
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'production runner uses CUDA')
+    def test_failed_validation_and_frozen_evaluation_dispatch(self):
+        cfg, base, native = settings()
+        cfg.update(updates=2, initial_replay=12, replay_batch=8, new_trajectories=6,
+                   replay_capacity=32, critic_updates=1, posterior_updates=1,
+                   credit_group=2, auxiliary_prefix_batch=8, validation_updates=[1, 2])
+        bad = dict(gain=[-1.0], terminal_gain_se=0.1, coverage90=[0.9])
+        with torch.device('cuda'), TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for mode, cap, outcome, failed, scored in (
+                ('enforce', 14400, 'BA_validation_failed', [1], False),
+                ('report-only', 14400, 'completed', [1, 2], True),
+                ('report-only', 1, 'budget_stop', [1], True),
+            ):
+                args = SimpleNamespace(shared_expert_critic=False, posterior_validation_mode=mode,
+                                       uniform=True, horizon=3, experiments=root, charged_seconds=0,
+                                       receipt=root/f'receipt-{outcome}')
+                with patch.object(driver, 'settings', return_value=(dict(cfg, max_allocation_seconds=cap), base, native)), \
+                        patch.object(driver, 'validate', return_value=dict(common=bad, on_policy=bad)), \
+                        patch.object(driver, 'evaluate') as evaluate:
+                    if outcome == 'completed':
+                        driver.run(args)
+                    else:
+                        with self.assertRaises(SystemExit):
+                            driver.run(args)
+                    folder = Path(args.receipt.read_text().strip())
+                    status = json.loads((folder/'status.json').read_text())
+                    self.assertEqual(status['status'], outcome)
+                    self.assertEqual(status['failed_validation_updates'], failed)
+                    self.assertEqual(status['frozen_evaluation_completed'], scored)
+                    self.assertEqual(evaluate.call_count, int(scored))
 
     def test_shared_expert_critic(self):
         with torch.device(self.device):

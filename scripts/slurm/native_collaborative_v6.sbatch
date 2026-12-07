@@ -22,7 +22,8 @@ args=()
 case "${2:-}" in
     "") ;;
     --shared-expert-critic) args+=(--shared-expert-critic) ;;
-    *) echo "Unknown critic option: $2" >&2; exit 2 ;;
+    --report-only) args+=(--posterior-validation-mode report-only) ;;
+    *) echo "Unknown campaign option: $2" >&2; exit 2 ;;
 esac
 if ((cell % 2)); then args+=(--uniform); fi
 module load PyTorch/2.1.2-foss-2023a-CUDA-12.1.1 tqdm/4.66.1-GCCcore-12.3.0 scikit-learn/1.3.1-gfbf-2023a

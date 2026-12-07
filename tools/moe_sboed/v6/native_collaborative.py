@@ -183,8 +183,12 @@ class TrainingStop(Exception):
 def run(args):
     cfg,base,native=settings()
     cfg['shared_expert_critic'] = args.shared_expert_critic
+    cfg['posterior_validation_mode'] = args.posterior_validation_mode
     method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
     campaign = 'native_collaborative_v6_shared_critic_ba' if args.shared_expert_critic else 'native_collaborative_v6_ba'
+    report_only = args.posterior_validation_mode == 'report-only'
+    if report_only:
+        campaign += '_report_only'
     folder=allocate_run(args.experiments,campaign,args.horizon,[method])
     with args.receipt.open('x') as f:
         f.write(str(folder)+'\n')
@@ -202,6 +206,7 @@ def run(args):
          git=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),
          allocated_job=os.getenv('SLURM_JOB_ID'),prior_allocation_seconds=args.charged_seconds))
     checks=0
+    failed_checks=[]
     def observe():
         nonlocal checks
         step=a.update
@@ -214,7 +219,9 @@ def run(args):
             checks+=1
             save(folder/f'validation-{step}.json',result)
             if not useful(result,cfg):
-                raise TrainingStop('BA_validation_failed')
+                failed_checks.append(step)
+                if not report_only:
+                    raise TrainingStop('BA_validation_failed')
         if time.monotonic()-start+args.charged_seconds>=cfg['max_allocation_seconds']-cfg['evaluation_reserve_seconds']:
             raise TrainingStop('budget_stop')
     logger.journal_callback=observe
@@ -240,8 +247,14 @@ def run(args):
          process_cpu_seconds=time.process_time(),profile_charge_seconds=args.charged_seconds))
     if status=='completed':
         assert step==cfg['updates'] and a.route_steps==(0 if args.uniform else step)
+    should_evaluate = status == 'completed' or (report_only and status == 'budget_stop')
+    if should_evaluate:
+        if not all(p.isfinite().all().item() for p in a.actor_net.parameters()):
+            raise FloatingPointError('Nonfinite actor at evaluation checkpoint')
         evaluate(a,cfg,base,native,args,folder)
-    save(folder/'status.json',dict(status=status,completed_updates=step,wall_seconds=time.monotonic()-start))
+    save(folder/'status.json',dict(status=status,completed_updates=step,wall_seconds=time.monotonic()-start,
+         posterior_validation_mode=args.posterior_validation_mode,failed_validation_updates=failed_checks,
+         validation_checks=checks,frozen_evaluation_completed=should_evaluate))
     if status!='completed':
         raise SystemExit(3)
 
@@ -252,6 +265,8 @@ def main():
     parser.add_argument('--uniform',action='store_true')
     parser.add_argument('--shared-expert-critic', action='store_true',
                         help='Fit the value head on the four shared actor feature slots.')
+    parser.add_argument('--posterior-validation-mode', choices=('enforce', 'report-only'), default='enforce',
+                        help='Record identical posterior checks; report-only allows frozen design scoring after failure.')
     parser.add_argument('--bank-dir',type=Path,required=True)
     parser.add_argument('--experiments',type=Path,required=True)
     parser.add_argument('--receipt',type=Path,required=True)

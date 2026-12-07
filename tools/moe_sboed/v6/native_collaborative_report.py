@@ -34,10 +34,16 @@ def main(directory):
             tr=json.loads((root/'training.json').read_text())
             print(h,method,status,'episodes',tr['episodes'],'training seconds',tr['seconds'],
                   'router likelihoods',tr['replay_likelihoods'])
-            if status['status']!='completed':
+            complete = status['status']=='completed'
+            if not status.get('frozen_evaluation_completed',complete):
                 continue
-            assert tr['design_updates']==10001 and tr['episodes']==10021000
-            assert tr['router_updates']==(10001 if index==first else 0)
+            updates = tr['design_updates']
+            if complete:
+                assert updates == cfg['updates']
+            else:
+                assert status['status'] == 'budget_stop' and updates <= cfg['updates']
+            assert tr['episodes'] == cfg['initial_replay'] + updates * cfg['new_trajectories']
+            assert tr['router_updates'] == (updates if index==first else 0)
             e=json.loads((root/'evaluation.json').read_text())
             assert protocol is None or e['protocol']==protocol
             protocol=e['protocol']
@@ -47,8 +53,10 @@ def main(directory):
             z=v[:,-1]
             np.testing.assert_allclose([z.mean(),z.std(ddof=1)/len(z)**.5],
                                        [e['eig'],e['mcse']],atol=1e-9,rtol=0.)
-            print(h,method,'final sPCE',estimate(z))
-            scores.append(z)
+            label = 'full-schedule sPCE' if complete else 'partial-budget sPCE'
+            print(h,method,label,estimate(z),'failed BA checks',status.get('failed_validation_updates',[]))
+            if complete:
+                scores.append(z)
         if len(scores)==2:
             print(h,'learned minus uniform',estimate(scores[0]-scores[1]))
 
