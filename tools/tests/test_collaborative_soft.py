@@ -188,3 +188,45 @@ class CollaborativeTests(unittest.TestCase):
             self.assertEqual(changed, not uniform)
             self.assertEqual('router' in row['raw_gradient_norm'],not uniform)
             self.assertEqual(net.calls['router_replay_likelihoods']>0, not uniform)
+
+    def test_design_contribution_router_geometry_and_rl_update(self):
+        old, base = configuration(CONFIG.with_name('collaborative_soft_t30_expert_tasks_8k.yaml'))
+        cfg, _ = configuration(CONFIG.with_name('collaborative_soft_t30_design_contribution_8k.yaml'))
+        self.assertEqual(cfg, dict(old, design_contribution_router=True))
+        cfg.update(batch_size=8, credit_group=2, contrasts=16, auxiliary_prefix_batch=12)
+        old_net, _ = new(old, base, 4, False, 'cpu', CollaborativeSoft)
+        net, opts = new(cfg, base, 4, False, 'cpu', CollaborativeSoft)
+        uniform, fixed_opts = new(cfg, base, 4, True, 'cpu', CollaborativeSoft)
+        for key, param in net.state_dict().items():
+            if not key.startswith('router.'):
+                self.assertTrue(torch.equal(old_net.state_dict()[key], param), key)
+            self.assertTrue(torch.equal(uniform.state_dict()[key], param), key)
+        path, eps = self.path(net)
+        record = path['records'][0]
+        f, g = record['features'], record['g']
+        effect = net.router.contributions(f, net.head[0].weight)
+        shifted = g.clone()
+        shifted[:, 2] += .01
+        shifted[:, 0] -= .01
+        layer = net.head[0]
+        change = layer((shifted[...,None]*f).flatten(1))-layer((g[...,None]*f).flatten(1))
+        torch.testing.assert_close(change, .01*(effect[:,2]-effect[:,0]))
+        torch.testing.assert_close(g, (.3*eps[:,0] @ net.basis.T).softmax(-1))
+        reference_path = trajectory(old_net, path['truth'],
+                                    torch.zeros(6,4,1,dtype=g.dtype), eps, .3)
+        same_draws = trajectory(net, path['truth'], torch.zeros(6,4,1,dtype=g.dtype), eps, .3)
+        torch.testing.assert_close(same_draws['tokens'], reference_path['tokens'])
+        for step in (1,2):
+            row = update(net, cfg, opts, step, 'spce', 'cpu', 4)
+            self.assertGreater(row['raw_gradient_norm']['router'], 0.)
+        self.assertGreater(net.router.key.weight.grad.abs().sum().item(), 0.)
+        inp = record['inputs'].detach()
+        context, values = inp.split([net.router.state_width, 4*layer.out_features], dim=1)
+        perm = [2,0,3,1]
+        permuted = torch.cat((context, values.reshape(len(g),4,-1)[:,perm].flatten(1)),1)
+        torch.testing.assert_close(net.router(permuted) @ net.basis.T,
+                                   (net.router(inp) @ net.basis.T)[:,perm])
+        update(uniform, cfg, fixed_opts, 1, 'spce', 'cpu', 4)
+        _, rec = uniform.step(uniform.initial(2), [], 0)
+        self.assertTrue((rec['g'] == .25).all())
+        self.assertEqual(uniform.calls['router_replay_likelihoods'], 0)

@@ -11,6 +11,35 @@ from .information_experts import EvidenceEncoder
 from .staged_information import CubatureBelief
 
 
+class DesignContributionRouter(nn.Module):
+    """Compare each expert's effect on the shared decoder with one history query."""
+
+    def __init__(self, state_width, head_width, basis):
+        super().__init__()
+        self.state_width = state_width
+        self.query = nn.Sequential(nn.Linear(state_width, 64), nn.SiLU(), nn.Linear(64, 32))
+        self.key = nn.Linear(head_width, 32, bias=False)
+        self.register_buffer('basis', basis.clone(), persistent=False)
+        # Start with zero mean and a nonzero derivative through the query readout.
+        nn.init.zeros_(self.query[-1].weight)
+        nn.init.zeros_(self.query[-1].bias)
+
+    @staticmethod
+    def contributions(features, head_weight):
+        # Columns in the shared decoder correspond to contiguous expert slots.
+        blocks = head_weight.reshape(head_weight.size(0), *features.shape[1:])
+        return torch.einsum('bjf,hjf->bjh', features, blocks)
+
+    def forward(self, inputs):
+        state = inputs[:, :self.state_width]
+        effects = inputs[:, self.state_width:].reshape(len(state), 4, self.key.in_features)
+        relative = effects - effects.mean(dim=1, keepdim=True)
+        directions = F.normalize(self.key(relative), dim=-1, eps=1e-5)
+        # The query norm controls preference strength. U.T removes the common logit.
+        scores = (directions * self.query(state)[:, None]).sum(-1)
+        return scores @ self.basis
+
+
 class CollaborativeSoft(nn.Module):
     def __init__(self, model, horizon, uniform, cfg):
         super().__init__()
@@ -33,13 +62,15 @@ class CollaborativeSoft(nn.Module):
         self.task_heads = nn.ModuleList(nn.Linear(64, n) for n in (16, 8, 5, 1))
         self.belief = CubatureBelief(model, cfg['posterior_width'], cfg['components'])
         self.belief.encoder = EvidenceEncoder(3, cfg['posterior_width'])
-        # Encoder, four expert outputs, joint belief mean/spread and remaining budget.
-        self.router = nn.Sequential(nn.Linear(128 + 256 + 8 + 1, 64), nn.SiLU(), nn.Linear(64, 3))
-        nn.init.zeros_(self.router[-1].weight)
-        nn.init.zeros_(self.router[-1].bias)
-        self.router.requires_grad_(False)
         basis = torch.tensor([[1,1,1],[-1,1,1],[0,-2,1],[0,0,-3]], dtype=torch.float64)
         self.register_buffer('basis', basis / basis.norm(dim=0))
+        if cfg.get('design_contribution_router', False):
+            self.router = DesignContributionRouter(128 + 8 + 1, self.head[0].out_features, self.basis)
+        else:
+            self.router = nn.Sequential(nn.Linear(128 + 256 + 8 + 1, 64), nn.SiLU(), nn.Linear(64, 3))
+            nn.init.zeros_(self.router[-1].weight)
+            nn.init.zeros_(self.router[-1].bias)
+        self.router.requires_grad_(False)
         self.register_buffer('stages', torch.eye(horizon))
         probes = np.random.default_rng(cfg['hypothesis_seed']).standard_normal((16, 4))
         self.register_buffer('hypotheses', torch.from_numpy(probes))
@@ -73,7 +104,11 @@ class CollaborativeSoft(nn.Module):
         mean = (nodes * weights).sum(1)
         sd = ((weights * (nodes-mean[:,None]).square()).sum(1) + 1e-10).sqrt()
         rem = hidden.new_full((batch,1), (self.horizon-t)/self.horizon)
-        inputs = torch.cat((encoded, features.flatten(1), mean, sd, rem), -1)
+        if isinstance(self.router, DesignContributionRouter):
+            effects = self.router.contributions(features, self.head[0].weight)
+            inputs = torch.cat((encoded, mean, sd, rem, effects.flatten(1)), -1)
+        else:
+            inputs = torch.cat((encoded, features.flatten(1), mean, sd, rem), -1)
         gates = hidden.new_full((batch,4), .25)
         if self.phase == 'joint' and not (self.uniform or force_uniform):
             if eps is None or sigma <= 0:
