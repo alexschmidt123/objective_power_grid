@@ -736,6 +736,9 @@ class PGvsOED(VSOED):
             self.dowel.logger.pop_prefix()
             self.dowel.logger.dump_all()
             
+    def design_perturbation(self, designs, scale):
+        return torch.randn(designs.shape) * scale
+
     def asses(self, n_traj=10000, design_noise_scale=None, in_training=False,
               use_PCE=True, use_PCE_incre=True, n_contrastive_sample=10000,
               return_nkld_rewards=False, return_all=False, 
@@ -817,7 +820,7 @@ class PGvsOED(VSOED):
                 
                 dcs_hist[:, k, :] = dcs
                 # Add design noise for exploration. 
-                ds = dcs + torch.randn(dcs.shape) * design_noise_scale
+                ds = dcs + self.design_perturbation(dcs, design_noise_scale)
                 ds = torch.maximum(ds, self.design_bounds[:, 0])
                 ds = torch.minimum(ds, self.design_bounds[:, 1])
                 ds_hist[:, k, :] = ds

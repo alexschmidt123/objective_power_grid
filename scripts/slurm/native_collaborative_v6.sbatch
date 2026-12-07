@@ -1,0 +1,31 @@
+#!/bin/bash
+#SBATCH -J v6-native-collab
+#SBATCH -A jl3lab
+#SBATCH -p gpu_p
+#SBATCH --gres=gpu:H100:1
+#SBATCH -n 1
+#SBATCH -c 4
+#SBATCH --mem=64G
+#SBATCH -t 04:00:00
+#SBATCH --array=0-3
+set -euo pipefail
+started=$(date +%s)
+cd "${SLURM_SUBMIT_DIR:?}"
+campaign=${1:?supply a fresh campaign directory}
+cell=${SLURM_ARRAY_TASK_ID:?}
+case "$cell" in
+    0|1) horizon=15 ;;
+    2|3) horizon=30 ;;
+    *) exit 2 ;;
+esac
+args=()
+if ((cell % 2)); then args+=(--uniform); fi
+module load PyTorch/2.1.2-foss-2023a-CUDA-12.1.1 tqdm/4.66.1-GCCcore-12.3.0 scikit-learn/1.3.1-gfbf-2023a
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+root="$HOME/objective_power_grid/experiments"
+bank="$root/_legacy_archive/temp_research_20261115/scratch_runs/moe_hec_v2_icml_20261109/evaluation"
+test "$(git rev-parse HEAD)" = "$(cat "$campaign/revision")"
+V6_TEST_DEVICE=cuda python3 -m unittest tools.tests.test_native_collaborative_v6 > "$campaign/smoke-$cell.log" 2>&1
+exec python3 -m tools.moe_sboed.v6.native_collaborative --horizon "$horizon" "${args[@]}" \
+    --bank-dir "$bank" --experiments "$root" --receipt "$campaign/full-$cell" \
+    --charged-seconds "$(( $(date +%s) - started ))"
