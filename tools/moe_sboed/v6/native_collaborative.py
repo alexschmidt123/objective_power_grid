@@ -182,8 +182,10 @@ class TrainingStop(Exception):
 
 def run(args):
     cfg,base,native=settings()
+    cfg['shared_expert_critic'] = args.shared_expert_critic
     method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
-    folder=allocate_run(args.experiments,'native_collaborative_v6_ba',args.horizon,[method])
+    campaign = 'native_collaborative_v6_shared_critic_ba' if args.shared_expert_critic else 'native_collaborative_v6_ba'
+    folder=allocate_run(args.experiments,campaign,args.horizon,[method])
     with args.receipt.open('x') as f:
         f.write(str(folder)+'\n')
     start=time.monotonic()
@@ -248,6 +250,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--horizon',type=int,required=True,choices=[15,30])
     parser.add_argument('--uniform',action='store_true')
+    parser.add_argument('--shared-expert-critic', action='store_true',
+                        help='Fit the value head on the four shared actor feature slots.')
     parser.add_argument('--bank-dir',type=Path,required=True)
     parser.add_argument('--experiments',type=Path,required=True)
     parser.add_argument('--receipt',type=Path,required=True)

@@ -39,14 +39,20 @@ class NativeCollaborativeActor(nn.Module):
     def mean(self, encoded):
         return (10 * torch.tanh(self.router(encoded) / 10)) @ self.basis
 
-    def action(self, x, eps):
+    def weighted_slots(self, x, eps=None):
         encoded = self.encoder(x)
         features = torch.stack([expert(encoded) for expert in self.experts], -2)
         if self.uniform:
             gates = torch.full_like(features[...,0], .25)
         else:
-            gates = ((self.mean(encoded) + self.sigma * eps) @ self.basis.T).softmax(-1)
-        return -4 + 8*self.decision((gates.unsqueeze(-1)*features).flatten(-2)).sigmoid()
+            logits = self.mean(encoded)
+            if eps is not None:
+                logits = logits + self.sigma * eps
+            gates = (logits @ self.basis.T).softmax(-1)
+        return (gates.unsqueeze(-1)*features).flatten(-2)
+
+    def action(self, x, eps):
+        return -4 + 8*self.decision(self.weighted_slots(x, eps)).sigmoid()
 
     def forward(self, x):
         eps = None
@@ -55,6 +61,32 @@ class NativeCollaborativeActor(nn.Module):
             if self.record is not None:
                 self.record.append(eps)
         return self.action(x, eps)
+
+
+class SharedExpertCritic(nn.Module):
+    """Action-value head on the actor's four slots, following feature fusion in ScaleMoE.
+
+    History uses the router at zero innovation. The supplied physical design already
+    contains the realized routing and exploration effects. Replay therefore evaluates
+    Q(history, design) without drawing or inferring a latent behavior-policy route.
+    """
+
+    def __init__(self, actor, design_dim):
+        super().__init__()
+        # A bound read method keeps shared actor weights out of critic optimizers
+        # and Polyak updates. Target critics receive the target actor's read method.
+        self.read_slots = actor.weighted_slots
+        self.design_dim = design_dim
+        slot_dim = actor.decision[0].in_features
+        self.value = nn.Sequential(nn.Linear(slot_dim + design_dim, 128), nn.ReLU(),
+                                   nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 1))
+
+    def forward(self, inputs):
+        history = inputs[..., :-self.design_dim]
+        design = inputs[..., -self.design_dim:]
+        with torch.no_grad():
+            slots = self.read_slots(history)
+        return self.value(torch.cat((slots, design), dim=-1))
 
 
 def prefix_input(ds, ys, stages):
@@ -212,6 +244,10 @@ class RoutedNative(PGvsOED):
         self.actor_target_net = copy.deepcopy(self.actor_net)
         for index,net in enumerate((self.actor_net,self.actor_target_net)):
             net.stream = torch.Generator(device=device).manual_seed(cfg['seed']+91001+index)
+        if cfg.get('shared_expert_critic', False):
+            self.critic_net = SharedExpertCritic(self.actor_net, self.n_design).to(device)
+            self.critic_target_net = SharedExpertCritic(self.actor_target_net, self.n_design).to(device)
+            self.critic_target_net.load_state_dict(self.critic_net.state_dict())
         self.initial_collection_done = False
         self.exploration_trace = None
         self.replay_likelihoods = self.replay_posterior_rows = self.route_steps = 0

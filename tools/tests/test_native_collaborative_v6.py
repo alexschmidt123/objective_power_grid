@@ -56,6 +56,39 @@ class NativeCollaborativeTests(unittest.TestCase):
                             self.assertTrue(torch.isfinite(torch.tensor(result[name]['gain'])).all())
 
 
+    def test_shared_expert_critic(self):
+        with torch.device(self.device):
+            cfg, _, _ = settings()
+            cfg.update(shared_expert_critic=True, updates=2, initial_replay=12, replay_batch=8,
+                       new_trajectories=6, replay_capacity=32, critic_updates=1,
+                       posterior_updates=1, credit_group=2, auxiliary_prefix_batch=8)
+            for horizon in (15, 30):
+                first = None
+                for uniform in (False, True):
+                    a, logger = build(cfg, horizon, uniform)
+                    actor, critic = a.actor_net, a.critic_net
+                    initial = digest(critic)
+                    if first is None:
+                        first = initial
+                    self.assertEqual(first, initial)
+                    self.assertEqual(digest(a.critic_target_net), initial)
+                    self.assertIs(a.critic_target_net.read_slots.__self__, a.actor_target_net)
+                    self.assertFalse(set(actor.parameters()) & set(critic.parameters()))
+                    x = torch.randn(6, a.critic_input_dimn, requires_grad=True)
+                    state = actor.stream.get_state().clone()
+                    q = critic(x)
+                    self.assertEqual(q.shape, (6, 1))
+                    torch.testing.assert_close(q, critic(x))
+                    self.assertTrue(torch.equal(state, actor.stream.get_state()))
+                    q.sum().backward()
+                    self.assertTrue(all(p.grad is None for p in actor.parameters()))
+                    self.assertGreater(x.grad[:, -a.n_design:].abs().sum().item(), 0)
+                    self.assertEqual(x.grad[:, :-a.n_design].count_nonzero().item(), 0)
+                    train(a, logger, cfg)
+                    self.assertNotEqual(digest(critic), initial)
+                    self.assertNotEqual(digest(a.critic_target_net), initial)
+                    self.assertEqual(a.route_steps, 0 if uniform else 2)
+
     def test_credit_matches_scalar_branch_with_shared_exploration(self):
         with torch.device(self.device), torch.no_grad():
             cfg,_,_=settings()
