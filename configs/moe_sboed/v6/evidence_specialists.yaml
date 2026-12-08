@@ -1,0 +1,40 @@
+implementation: moe_sboed_v6
+system: location_finding
+architecture: information_experts_128
+query_coordinates: belief_centered_full_physical_box
+static_posterior_history: additive_features_and_count
+posterior_prefix_weighting: proportional_to_prefix_length
+spce_training_arithmetic: terminal_relative_log_likelihood
+expert_query_initialization: belief_geometry_discrimination_fisher_prospective
+fisher_response: unit_reference_covariance_reduction
+reader_width: 16
+seed: 101
+study_horizons: [15, 30]
+estimators: [spce, variational_ba]
+batch_size: 2000
+contrasts: 2000
+microbatch: 100
+posterior_width: 128
+components: 8
+uniform_updates: 14000
+joint_updates: 6000
+credit_group: 100
+max_allocation_seconds: 14400
+evaluation_reserve_seconds: 600
+validation_cases: 128
+validation_seed: 917447
+validation_coverage: [0.80, 0.99]
+minimum_terminal_ba_gain: 0.0
+learning_rate: 0.00005
+betas: [0.8, 0.998]
+lr_decay: 0.98
+decay_every: 1000
+group_gradient_cap: 100.0
+router_sigma_start: 0.4
+router_sigma_end: 0.15
+deployment_sigma: 0.15
+deployment_seed: 198101
+training_lock: configs/moe_sboed/v6/expert_history_matched20k_seed101.yaml
+training_lock_sha256: 1c6511e9c8d9dc5226b59098d65a495b615850aae1ea6a5083579889aa8565aa
+benchmark_lock: configs/location_finding/location_native_baselines.yaml
+benchmark_lock_sha256: 7ef44116a955b8e3c2e0420da3a8c42352837d9afbf326e21dd9f6dbaee5dabb
