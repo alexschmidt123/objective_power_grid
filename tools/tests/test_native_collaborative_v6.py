@@ -94,6 +94,23 @@ class NativeCollaborativeTests(unittest.TestCase):
                     self.assertEqual(status['frozen_evaluation_completed'], scored)
                     self.assertEqual(evaluate.call_count, int(scored))
 
+    def test_milestone_logging_with_optional_directory(self):
+        cfg, _, _ = settings()
+        algorithm, logger = build(cfg, 15, False)
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for destination in (None, directory):
+                logger.directory = destination
+                for step in (999, 1000, 1001):
+                    logger.tabular.record('Epoch', step)
+                    logger.tabular.record('Reward/MeanReward', 0.)
+                    logger.dump_all()
+                checkpoint = directory/'vsoed_actor_update1000.pt'
+                self.assertEqual(checkpoint.exists(), destination is not None)
+            saved = torch.load(checkpoint, map_location='cpu', weights_only=True)
+            self.assertEqual(saved['update'], 1000)
+            self.assertEqual(saved['actor_state'].keys(), algorithm.actor_net.state_dict().keys())
+
     def test_shared_expert_critic(self):
         with torch.device(self.device):
             cfg, _, _ = settings()

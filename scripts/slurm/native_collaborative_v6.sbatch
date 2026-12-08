@@ -18,6 +18,11 @@ case "$cell" in
     2|3) horizon=30 ;;
     *) exit 2 ;;
 esac
+prior_seconds=0
+if [[ -f "$campaign/prior-seconds-$cell" ]]; then
+    read -r prior_seconds < "$campaign/prior-seconds-$cell"
+    [[ "$prior_seconds" =~ ^[0-9]+$ ]]
+fi
 args=()
 case "${2:-}" in
     "") ;;
@@ -34,4 +39,4 @@ test "$(git rev-parse HEAD)" = "$(cat "$campaign/revision")"
 V6_TEST_DEVICE=cuda python3 -m unittest tools.tests.test_native_collaborative_v6 > "$campaign/smoke-$cell.log" 2>&1
 exec python3 -m tools.moe_sboed.v6.native_collaborative --horizon "$horizon" "${args[@]}" \
     --bank-dir "$bank" --experiments "$root" --receipt "$campaign/full-$cell" \
-    --charged-seconds "$(( $(date +%s) - started ))"
+    --charged-seconds "$(( $(date +%s) - started + prior_seconds ))"

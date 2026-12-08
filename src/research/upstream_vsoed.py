@@ -86,7 +86,7 @@ class Logger:
             print(f"upstream vsOED-G-I update {update}: variational reward={row['Reward/MeanReward']}", flush=True)
             if self.directory is not None:
                 (self.directory/'vsoed_upstream_history.json').write_text(json.dumps(self.history,indent=2)+'\n')
-        if self.algorithm is not None and update>0 and update%1000==0:
+        if self.directory is not None and self.algorithm is not None and update>0 and update%1000==0:
             torch.save(dict(commit=COMMIT, update=update,
                 actor_state={k:v.cpu() for k,v in self.algorithm.actor_net.state_dict().items()}),
                 self.directory/f'vsoed_actor_update{update}.pt')
