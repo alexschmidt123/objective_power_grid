@@ -39,6 +39,11 @@ elif [[ ${2:-} == --prefix15 ]]; then
 elif [[ ${2:-} == --expert-tasks-8k ]]; then
     [[ $i == 2 || $i == 3 ]] || exit 2
     cfg=configs/moe_sboed/v6/collaborative_soft_t30_expert_tasks_8k.yaml
+elif [[ ${2:-} == --joint-geometry ]]; then
+    [[ $i == 2 || $i == 3 ]] || exit 2
+    sha256sum --quiet -c "$campaign/source.sha256"
+    V6_TEST_DEVICE=cuda python3 -m unittest tools.tests.test_joint_source_geometry > "$campaign/smoke-$i.log" 2>&1
+    cfg=configs/moe_sboed/v6/collaborative_joint_geometry_t30.yaml
 elif [[ ${2:-} == --task-initialized-routing ]]; then
     (( i < 4 )) || exit 2
     sha256sum --quiet -c "$campaign/source.sha256"

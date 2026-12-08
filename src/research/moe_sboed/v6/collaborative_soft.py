@@ -41,6 +41,23 @@ class DesignContributionRouter(nn.Module):
         return scores @ self.basis
 
 
+def joint_source_geometry(nodes, weights):
+    """Exact first/second-moment summaries for the two exchangeable sources."""
+    a, b = nodes.split(2, dim=-1)
+    center = (a + b) / math.sqrt(2)
+    separation = (a - b) / math.sqrt(2)
+    mean = (weights * center).sum(1)
+
+    def planar_moments(z):
+        x, y = z.unbind(-1)
+        packed = torch.stack((x.square(), x*y, y.square()), -1)
+        return (weights * packed).sum(1) - z.new_tensor([1., 0., 1.])
+
+    # Both moment matrices equal the identity under the original normal prior.
+    return torch.cat((mean, planar_moments(center - mean[:, None]),
+                      planar_moments(separation)), -1).asinh()
+
+
 class CollaborativeSoft(nn.Module):
     def __init__(self, model, horizon, uniform, cfg):
         super().__init__()
@@ -84,6 +101,10 @@ class CollaborativeSoft(nn.Module):
             self.initialization_receipt['task_calibration'] = initialize_experts(
                 self.encoder, self.experts, horizon, cfg['hypothesis_seed'])
 
+        if cfg.get('joint_source_geometry', False):
+            self.geometry_projection = nn.Linear(8, 128, bias=False)
+            nn.init.zeros_(self.geometry_projection.weight)
+
     def design_parameters(self):
         return [p for n, p in self.named_parameters() if not n.startswith(('belief.', 'router.'))]
 
@@ -105,9 +126,11 @@ class CollaborativeSoft(nn.Module):
                        padded[:,:,:2].flatten(1) * self.model.benchmark.action_scale,
                        padded[:,:,2] * self.model.benchmark.obs_scale), -1)
         encoded = self.encoder(x)
-        features = torch.stack([expert(encoded) for expert in self.experts], 1)
         nodes, lw = self.belief.integration(hidden, t)
         weights = lw.exp()[..., None]
+        if hasattr(self, 'geometry_projection'):
+            encoded = encoded + self.geometry_projection(joint_source_geometry(nodes, weights))
+        features = torch.stack([expert(encoded) for expert in self.experts], 1)
         mean = (nodes * weights).sum(1)
         sd = ((weights * (nodes-mean[:,None]).square()).sum(1) + 1e-10).sqrt()
         rem = hidden.new_full((batch,1), (self.horizon-t)/self.horizon)
