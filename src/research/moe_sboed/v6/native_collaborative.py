@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .task_initialized_routing import EffectRouter, design_shifts, initialize_experts
 from src.research.vendor.vsoed.pg_vsoed import PGvsOED
 from tools.moe_sboed.v6.information_experts import group_stages
 
@@ -32,12 +33,29 @@ class NativeCollaborativeActor(nn.Module):
         self.router.requires_grad_(False)
         basis = torch.tensor([[1.,1.,1.],[-1.,1.,1.],[0.,-2.,1.],[0.,0.,-3.]])
         self.register_buffer('basis', basis / basis.norm(dim=0))
+        self.calibration = None
+        self.probe_decodes = 0
+        if cfg.get('task_initialized_routing', False):
+            self.router = EffectRouter(129, self.basis)
+            self.router.requires_grad_(False)
+            self.calibration = initialize_experts(self.encoder, self.experts, horizon, cfg['hypothesis_seed'])
+            self.register_buffer('remaining', torch.arange(horizon, 0, -1).to(self.basis) / horizon)
         self.sigma = cfg['router_sigma_start']
         self.stream = None
         self.record = None
 
     def mean(self, encoded):
+        if isinstance(self.router, EffectRouter):
+            return self.router(encoded)
         return (10 * torch.tanh(self.router(encoded) / 10)) @ self.basis
+
+    def routing_state(self, x, encoded, features):
+        if not isinstance(self.router, EffectRouter):
+            return encoded
+        shifts = design_shifts(features, self.decision, lambda z: -4 + 8*z.sigmoid())
+        self.probe_decodes += 5 * (x.numel() // x.size(-1))
+        rem = (x[..., :self.horizon] @ self.remaining).unsqueeze(-1)
+        return torch.cat((encoded, rem, shifts), -1)
 
     def weighted_slots(self, x, eps=None):
         encoded = self.encoder(x)
@@ -45,7 +63,7 @@ class NativeCollaborativeActor(nn.Module):
         if self.uniform:
             gates = torch.full_like(features[...,0], .25)
         else:
-            logits = self.mean(encoded)
+            logits = self.mean(self.routing_state(x, encoded, features))
             if eps is not None:
                 logits = logits + self.sigma * eps
             gates = (logits @ self.basis.T).softmax(-1)
@@ -232,7 +250,12 @@ class RoutedNative(PGvsOED):
                     ys_hist=ys,params=theta)-self.prior.log_poi_prior(theta)-prefix)
         self.replay_posterior_rows += len(theta)
         credit = weights[:,0]*gain - weights[:,1]*alt_gain
-        encoded = self.actor_net.encoder(prefix_input(ds,ys,stages))
+        x = prefix_input(ds,ys,stages)
+        actor = self.actor_net
+        encoded = actor.encoder(x)
+        if isinstance(actor.router, EffectRouter):
+            features = torch.stack([e(encoded) for e in actor.experts], -2)
+            encoded = actor.routing_state(x, encoded, features)
         return credit.to(ds),encoded
 
     def install_actor(self,cfg,uniform):

@@ -182,11 +182,14 @@ class TrainingStop(Exception):
 
 def run(args):
     cfg,base,native=settings()
+    cfg['task_initialized_routing'] = getattr(args, 'task_initialized_routing', False)
     cfg['shared_expert_critic'] = args.shared_expert_critic
     cfg['posterior_validation_mode'] = args.posterior_validation_mode
     method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
     campaign = 'native_collaborative_v6_shared_critic_ba' if args.shared_expert_critic else 'native_collaborative_v6_ba'
     report_only = args.posterior_validation_mode == 'report-only'
+    if cfg['task_initialized_routing']:
+        campaign += '_task_init_effect_router'
     if report_only:
         campaign += '_report_only'
     folder=allocate_run(args.experiments,campaign,args.horizon,[method])
@@ -197,6 +200,7 @@ def run(args):
     save(folder/'config.json',dict(cfg,horizon=args.horizon))
     save(folder/'manifest.json',dict(method=method,seed=cfg['seed'],horizon=args.horizon,
          initialization='fresh actor, critic, posterior, optimizers and replay',
+         task_calibration=a.actor_net.calibration,
          actor=digest(a.actor_net),critic=digest(a.critic_net),
          posterior=[digest(n[0]) for n in a.post_approx.poi_post_nets.values()],
          parameters={k:sum(p.numel() for p in m.parameters()) for k,m in a.actor_net.named_children()},
@@ -240,6 +244,7 @@ def run(args):
          simulator_interactions=episodes*a.n_stage,training_contrasts=0,
          auxiliary_hypothesis_likelihoods=a.tasks.query_count,validation_episodes=2*checks*cfg['validation_cases'],
          replay_likelihoods=a.replay_likelihoods,replay_posterior_rows=a.replay_posterior_rows,
+         router_probe_head_decodes=a.actor_net.probe_decodes+a.actor_target_net.probe_decodes,
          design_updates=step,critic_updates=step*cfg['critic_updates'],router_updates=a.route_steps,
          posterior_updates=step*cfg['posterior_updates']*a.n_stage,
          validation_simulator_interactions=2*checks*cfg['validation_cases']*a.n_stage,
@@ -262,6 +267,7 @@ def run(args):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--horizon',type=int,required=True,choices=[15,30])
+    parser.add_argument('--task-initialized-routing',action='store_true')
     parser.add_argument('--uniform',action='store_true')
     parser.add_argument('--shared-expert-critic', action='store_true',
                         help='Fit the value head on the four shared actor feature slots.')

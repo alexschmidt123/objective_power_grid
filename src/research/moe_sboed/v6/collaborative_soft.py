@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .task_initialized_routing import EffectRouter, design_shifts, initialize_experts
 from .information_experts import EvidenceEncoder
 from .staged_information import CubatureBelief
 
@@ -64,7 +65,9 @@ class CollaborativeSoft(nn.Module):
         self.belief.encoder = EvidenceEncoder(3, cfg['posterior_width'])
         basis = torch.tensor([[1,1,1],[-1,1,1],[0,-2,1],[0,0,-3]], dtype=torch.float64)
         self.register_buffer('basis', basis / basis.norm(dim=0))
-        if cfg.get('design_contribution_router', False):
+        if cfg.get('task_initialized_routing', False):
+            self.router = EffectRouter(128 + 256 + 8 + 1, self.basis)
+        elif cfg.get('design_contribution_router', False):
             self.router = DesignContributionRouter(128 + 8 + 1, self.head[0].out_features, self.basis)
         else:
             self.router = nn.Sequential(nn.Linear(128 + 256 + 8 + 1, 64), nn.SiLU(), nn.Linear(64, 3))
@@ -76,6 +79,10 @@ class CollaborativeSoft(nn.Module):
         self.register_buffer('hypotheses', torch.from_numpy(probes))
         self.initialization_receipt = dict(expert_seeds=cfg['expert_seeds'], inherited_checkpoints=0,
                                            hypothesis_seed=cfg['hypothesis_seed'])
+
+        if cfg.get('task_initialized_routing', False):
+            self.initialization_receipt['task_calibration'] = initialize_experts(
+                self.encoder, self.experts, horizon, cfg['hypothesis_seed'])
 
     def design_parameters(self):
         return [p for n, p in self.named_parameters() if not n.startswith(('belief.', 'router.'))]
@@ -109,6 +116,10 @@ class CollaborativeSoft(nn.Module):
             inputs = torch.cat((encoded, mean, sd, rem, effects.flatten(1)), -1)
         else:
             inputs = torch.cat((encoded, features.flatten(1), mean, sd, rem), -1)
+        if isinstance(self.router, EffectRouter) and not (self.uniform or force_uniform):
+            shifts = design_shifts(features, self.head, lambda z: self.model.feasible(z, history))
+            inputs = torch.cat((inputs, shifts), -1)
+            self.calls['router_probe_head_decodes'] += 5*batch
         gates = hidden.new_full((batch,4), .25)
         if self.phase == 'joint' and not (self.uniform or force_uniform):
             if eps is None or sigma <= 0:

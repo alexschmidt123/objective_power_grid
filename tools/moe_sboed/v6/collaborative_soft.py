@@ -59,7 +59,8 @@ class TaskUpdate:
 if __name__ == '__main__':
     os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
     main(CONFIG, CollaborativeSoft, route_flag='--collaborative-soft',
-         additional_configs=(CONFIG.with_name('collaborative_soft_ba_coverage.yaml'),
+         additional_configs=(CONFIG.with_name('collaborative_task_init_effect_router.yaml'),
+                             CONFIG.with_name('collaborative_soft_ba_coverage.yaml'),
                              CONFIG.with_name('collaborative_soft_t30_joint8k.yaml'),
                              CONFIG.with_name('collaborative_soft_t15_single_phase_8k.yaml'),
                              CONFIG.with_name('collaborative_soft_t30_expert_tasks_8k.yaml'),

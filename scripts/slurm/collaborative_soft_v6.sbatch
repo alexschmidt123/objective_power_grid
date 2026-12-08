@@ -39,6 +39,12 @@ elif [[ ${2:-} == --prefix15 ]]; then
 elif [[ ${2:-} == --expert-tasks-8k ]]; then
     [[ $i == 2 || $i == 3 ]] || exit 2
     cfg=configs/moe_sboed/v6/collaborative_soft_t30_expert_tasks_8k.yaml
+elif [[ ${2:-} == --task-initialized-routing ]]; then
+    (( i < 4 )) || exit 2
+    sha256sum --quiet -c "$campaign/source.sha256"
+    module load tqdm/4.66.1-GCCcore-12.3.0 scikit-learn/1.3.1-gfbf-2023a
+    V6_TEST_DEVICE=cuda python3 -m unittest tools.tests.test_task_initialized_v6.TaskInitializedTests.test_direct_pair > "$campaign/smoke-$i.log" 2>&1
+    cfg=configs/moe_sboed/v6/collaborative_task_init_effect_router.yaml
 elif [[ ${2:-} == --single-phase-8k ]]; then
     (( i < 4 )) || exit 2
     cfg="configs/moe_sboed/v6/collaborative_soft_t${h}_single_phase_8k.yaml"
