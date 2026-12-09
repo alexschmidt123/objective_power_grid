@@ -195,6 +195,20 @@ def peer_centered_credit(weights, gains, stages, horizon):
     return centered, raw
 
 
+def route_critic_pair(actor, critic, history, features, mean, eps, noise):
+    """Predicted returns and the mean-route derivative at both antithetic actions."""
+    with torch.enable_grad():
+        center = mean.detach().requires_grad_(True)
+        perturbation = torch.stack((eps, -eps), dim=1).detach()
+        gates = ((center[:, None] + actor.sigma * perturbation) @ actor.basis.T).softmax(-1)
+        slots = (gates[..., None] * features.detach()[:, None]).flatten(-2)
+        designs = (-4 + 8*actor.decision(slots).sigmoid() + noise.detach()[:, None]).clamp(-4,4)
+        state = history.detach()[:, None].expand(-1,2,-1)
+        values = critic(torch.cat((state, designs), -1).flatten(0,1)).reshape(-1,2)
+        slope, = torch.autograd.grad(values.sum() * .5, center)
+    return values.detach(), slope.detach()
+
+
 class RoutedNative(PGvsOED):
     """Collect route and exploration innovations only on fresh training episodes."""
     def design_perturbation(self, designs, scale):
@@ -223,9 +237,14 @@ class RoutedNative(PGvsOED):
                 groups = group_stages(self.cfg['seed']+701023*(self.update+1),self.n_stage,
                                       math.ceil(len(eps)/group))
                 stages = torch.tensor(groups,device=eps.device).repeat_interleave(group)[:len(eps)]
-                credit, encoded = self.routing_credit(eps,perturb,stages)
+                if self.cfg.get('critic_route_control'):
+                    credit, encoded, slope = self.routing_credit(eps,perturb,stages,with_critic=True)
+                else:
+                    credit, encoded = self.routing_credit(eps,perturb,stages)
                 idx = torch.arange(len(eps),device=eps.device)
                 direction = eps[idx,stages]*credit[:,None]*(self.n_stage/actor.sigma)
+                if self.cfg.get('critic_route_control'):
+                    direction += self.n_stage*slope
                 actor.router.requires_grad_(True)
                 self.route_optimizer.zero_grad(set_to_none=True)
                 with torch.enable_grad():
@@ -241,7 +260,7 @@ class RoutedNative(PGvsOED):
             self.exploration_trace = None
 
     @torch.no_grad()
-    def routing_credit(self, eps, noise, stages):
+    def routing_credit(self, eps, noise, stages, *, with_critic=False):
         ds,ys,theta = self.ds_hist,self.ys_hist,self.params
         alt = ds.clone()
         factual_log = ds.new_zeros(len(ds), dtype=torch.float64)
@@ -282,6 +301,21 @@ class RoutedNative(PGvsOED):
         if isinstance(actor.router, EffectRouter):
             features = torch.stack([e(encoded) for e in actor.experts], -2)
             encoded = actor.routing_state(x, encoded, features)
+        if with_critic:
+            # Remove the critic's likelihood-weighted score contribution and
+            # restore its expected derivative through the Gaussian route.
+            # This identity also holds for an inaccurate or discounted critic.
+            innovation = eps[rows, stages]
+            values, slope = route_critic_pair(actor, self.critic_net, x, features,
+                                              actor.mean(encoded), innovation, noise[rows, stages])
+            control, _ = peer_centered_credit(weights, values.double(), stages, self.n_stage)
+            original = innovation * credit[:, None] / actor.sigma
+            credit = credit - control
+            revised = innovation * credit[:, None] / actor.sigma + slope
+            self.control_second_moments = torch.stack((original.square().sum(-1).mean(),
+                                                       revised.square().sum(-1).mean()))
+            self.route_critic_rows += values.numel()
+            return credit.to(ds), encoded, slope
         return credit.to(ds),encoded
 
     def install_actor(self,cfg,uniform):
@@ -300,6 +334,7 @@ class RoutedNative(PGvsOED):
         self.initial_collection_done = False
         self.exploration_trace = None
         self.replay_likelihoods = self.replay_posterior_rows = self.route_steps = 0
+        self.route_critic_rows = 0
         self.router_norm = 0.
         self.tasks = NativeTasks(self,cfg)
         if not uniform:

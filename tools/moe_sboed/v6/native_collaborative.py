@@ -186,6 +186,9 @@ def run(args):
     cfg['stage_peer_credit'] = getattr(args, 'stage_peer_credit', False)
     if cfg['stage_peer_credit'] and (args.uniform or not cfg['task_initialized_routing'] or args.shared_expert_critic):
         raise ValueError('Stage peer credit requires the learned task-initialized actor and native critic')
+    cfg['critic_route_control'] = getattr(args, 'critic_route_control', False)
+    if cfg['critic_route_control'] and not cfg['stage_peer_credit']:
+        raise ValueError('Critic route control uses stage-balanced peer credit.')
     cfg['shared_expert_critic'] = args.shared_expert_critic
     cfg['posterior_validation_mode'] = args.posterior_validation_mode
     method='moe-sboed-uniform' if args.uniform else 'moe-sboed'
@@ -195,6 +198,8 @@ def run(args):
         campaign += '_task_init_effect_router'
     if cfg['stage_peer_credit']:
         campaign += '_stage_peer_credit'
+    if cfg['critic_route_control']:
+        campaign += '_critic_control'
     if report_only:
         campaign += '_report_only'
     folder=allocate_run(args.experiments,campaign,args.horizon,[method])
@@ -224,6 +229,8 @@ def run(args):
                 f.write(json.dumps(dict(update=step,native_reward=a.averaged_reward,
                         **(dict(raw_centered_score_second_moments=a.credit_second_moments.tolist())
                            if hasattr(a, 'credit_second_moments') else {}),
+                        **(dict(peer_control_score_second_moments=a.control_second_moments.tolist())
+                           if hasattr(a, 'control_second_moments') else {}),
                         router_norm=a.router_norm,seconds=time.monotonic()-start),allow_nan=False)+'\n')
         if step in cfg['validation_updates']:
             result=validate(a,cfg)
@@ -252,6 +259,7 @@ def run(args):
          auxiliary_hypothesis_likelihoods=a.tasks.query_count,validation_episodes=2*checks*cfg['validation_cases'],
          replay_likelihoods=a.replay_likelihoods,replay_posterior_rows=a.replay_posterior_rows,
          router_probe_head_decodes=a.actor_net.probe_decodes+a.actor_target_net.probe_decodes,
+         router_critic_design_rows=a.route_critic_rows,
          design_updates=step,critic_updates=step*cfg['critic_updates'],router_updates=a.route_steps,
          posterior_updates=step*cfg['posterior_updates']*a.n_stage,
          validation_simulator_interactions=2*checks*cfg['validation_cases']*a.n_stage,
@@ -275,6 +283,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--horizon',type=int,required=True,choices=[15,30])
     parser.add_argument('--task-initialized-routing',action='store_true')
+    parser.add_argument('--critic-route-control', action='store_true')
     parser.add_argument('--stage-peer-credit', action='store_true')
     parser.add_argument('--uniform',action='store_true')
     parser.add_argument('--shared-expert-critic', action='store_true',
