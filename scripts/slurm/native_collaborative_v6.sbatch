@@ -28,6 +28,9 @@ case "${2:-}" in
     "") ;;
     --shared-expert-critic) args+=(--shared-expert-critic) ;;
     --task-initialized-routing) args+=(--task-initialized-routing --posterior-validation-mode report-only) ;;
+    --stage-peer-credit)
+        [[ $cell == 2 ]] || exit 2
+        args+=(--task-initialized-routing --stage-peer-credit --posterior-validation-mode report-only) ;;
     --report-only) args+=(--posterior-validation-mode report-only) ;;
     *) echo "Unknown campaign option: $2" >&2; exit 2 ;;
 esac
@@ -38,10 +41,11 @@ root="$HOME/objective_power_grid/experiments"
 bank="$root/_legacy_archive/temp_research_20261115/scratch_runs/moe_hec_v2_icml_20261109/evaluation"
 test "$(git rev-parse HEAD)" = "$(cat "$campaign/revision")"
 tests=(tools.tests.test_native_collaborative_v6)
-if [[ ${2:-} == --task-initialized-routing ]]; then
+if [[ ${2:-} == --task-initialized-routing || ${2:-} == --stage-peer-credit ]]; then
     sha256sum --quiet -c "$campaign/source.sha256"
     tests+=(tools.tests.test_task_initialized_v6.TaskInitializedTests.test_native_pair)
 fi
+if [[ ${2:-} == --stage-peer-credit ]]; then tests+=(tools.tests.test_ba_stage_peer); fi
 V6_TEST_DEVICE=cuda python3 -m unittest "${tests[@]}" > "$campaign/smoke-$cell.log" 2>&1
 exec python3 -m tools.moe_sboed.v6.native_collaborative --horizon "$horizon" "${args[@]}" \
     --bank-dir "$bank" --experiments "$root" --receipt "$campaign/full-$cell" \

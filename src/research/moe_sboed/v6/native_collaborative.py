@@ -179,6 +179,22 @@ class NativeTasks:
                 p.grad.add_(scale*g)
 
 
+def peer_centered_credit(weights, gains, stages, horizon):
+    """Subtract the mean remaining BA return of other episodes at the same stage.
+
+    In the signed antithetic score the baseline multiplies the posterior mean
+    sign. Its expected score contribution vanishes for any independent baseline.
+    """
+    expected_gain = (weights * gains).sum(-1)
+    raw = weights[:, 0]*gains[:, 0] - weights[:, 1]*gains[:, 1]
+    count = torch.bincount(stages, minlength=horizon)[stages]
+    totals = torch.zeros(horizon, device=weights.device, dtype=weights.dtype)
+    totals.scatter_add_(0, stages, expected_gain)
+    baseline = torch.where(count > 1, (totals[stages] - expected_gain) / (count - 1).clamp_min(1), 0.)
+    centered = raw - (weights[:, 0] - weights[:, 1]) * baseline
+    return centered, raw
+
+
 class RoutedNative(PGvsOED):
     """Collect route and exploration innovations only on fresh training episodes."""
     def design_perturbation(self, designs, scale):
@@ -201,7 +217,9 @@ class RoutedNative(PGvsOED):
             if capture:
                 eps = torch.stack(actor.record,1)
                 perturb = torch.stack(self.exploration_trace,1)
-                group = self.cfg['credit_group']
+                # A random permutation per horizon-sized block gives each row
+                # a uniform marginal stage and every stage floor/ceil(N/T) rows.
+                group = 1 if self.cfg.get('stage_peer_credit') else self.cfg['credit_group']
                 groups = group_stages(self.cfg['seed']+701023*(self.update+1),self.n_stage,
                                       math.ceil(len(eps)/group))
                 stages = torch.tensor(groups,device=eps.device).repeat_interleave(group)[:len(eps)]
@@ -249,7 +267,15 @@ class RoutedNative(PGvsOED):
         alt_gain = (self.post_approx.log_poi_post(stage=self.n_stage-1,ds_hist=alt,
                     ys_hist=ys,params=theta)-self.prior.log_poi_prior(theta)-prefix)
         self.replay_posterior_rows += len(theta)
-        credit = weights[:,0]*gain - weights[:,1]*alt_gain
+        if self.cfg.get('stage_peer_credit'):
+            credit, raw = peer_centered_credit(weights, torch.stack((gain, alt_gain), -1),
+                                               stages, self.n_stage)
+            rows = torch.arange(len(stages), device=stages.device)
+            score_norm2 = eps[rows, stages].double().square().sum(-1)
+            self.credit_second_moments = torch.stack(((raw.square()*score_norm2).mean(),
+                                                       (credit.square()*score_norm2).mean()))
+        else:
+            credit = weights[:,0]*gain - weights[:,1]*alt_gain
         x = prefix_input(ds,ys,stages)
         actor = self.actor_net
         encoded = actor.encoder(x)
