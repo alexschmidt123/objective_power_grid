@@ -144,7 +144,8 @@ class NativeTasks:
         lag = steps[None]-stages[:,None]
         increments = rewards[:,:-1].clone()
         increments[:,-1] += rewards[:,-1]
-        future = (increments*(lag>=0)*self.a.discount**lag.clamp_min(0)).sum(1,keepdim=True)/10
+        future_discount = self.cfg.get("auxiliary_discount", self.a.discount)
+        future = (increments*(lag>=0)*future_discount**lag.clamp_min(0)).sum(1,keepdim=True)/10
         self.query_count += ll.numel()
         return coarse,dis,fine,future
 

@@ -182,6 +182,10 @@ class TrainingStop(Exception):
 
 def run(args):
     cfg,base,native=settings()
+    if getattr(args, 'undiscounted_design', False):
+        # Only the design critic's Bellman target changes. Preserve expert task four.
+        cfg['auxiliary_discount'] = cfg['discount']
+        cfg['discount'] = 1.0
     cfg['task_initialized_routing'] = getattr(args, 'task_initialized_routing', False)
     cfg['stage_peer_credit'] = getattr(args, 'stage_peer_credit', False)
     if cfg['stage_peer_credit'] and (args.uniform or not cfg['task_initialized_routing'] or args.shared_expert_critic):
@@ -200,6 +204,8 @@ def run(args):
         campaign += '_stage_peer_credit'
     if cfg['critic_route_control']:
         campaign += '_critic_control'
+    if getattr(args, 'undiscounted_design', False):
+        campaign += '_undiscounted_design'
     if report_only:
         campaign += '_report_only'
     folder=allocate_run(args.experiments,campaign,args.horizon,[method])
@@ -283,6 +289,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--horizon',type=int,required=True,choices=[15,30])
     parser.add_argument('--task-initialized-routing',action='store_true')
+    parser.add_argument('--undiscounted-design', action='store_true')
     parser.add_argument('--critic-route-control', action='store_true')
     parser.add_argument('--stage-peer-credit', action='store_true')
     parser.add_argument('--uniform',action='store_true')
