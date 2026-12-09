@@ -50,11 +50,34 @@ def settings():
     return dict(cfg,**profile),base,native
 
 
+def mixture_components(gmm, inputs):
+    features = gmm.feature_net(inputs)
+    shape = (len(inputs), gmm.n_mixture, gmm.n_theta)
+    means = gmm.mu_net(features).sigmoid().reshape(shape)
+    means = means * (gmm.mu_bounds[:, 1] - gmm.mu_bounds[:, 0]) + gmm.mu_bounds[:, 0]
+    scales = gmm.sigma_net(features).sigmoid().reshape(shape) * gmm.max_sigmas + 1e-5
+    return gmm.weight_net(features), means, scales
+
+
+class NormalizedLocationPosterior(POST_APPROX):
+    """The native location benchmark uses a single model and diagonal Gaussians."""
+    def log_poi_post(self, stage=None, ds_hist=None, ys_hist=None, params=None, inputs=None):
+        if stage is None:
+            stage = self.stages_incre[-1]
+        if inputs is None:
+            inputs = self.form_input(stage, ds_hist, ys_hist)
+        logw, means, scales = mixture_components(self.poi_post_nets[stage][0], inputs)
+        density = torch.distributions.Normal(means, scales)
+        components = density.log_prob(params[:, None, :self.n_poi_max]).sum(-1)
+        return torch.logsumexp(logw + components, dim=-1)
+
+
 def build(cfg,h,uniform):
     set_random_seed(cfg['seed'])
     logger = Logger(100)
     model = SOURCE(multimodel=False,include_nuisance=False,include_goal=False)
-    post = POST_APPROX(n_stage=h,n_design=2,n_obs=1,n_pois=[4],model_weight=0,
+    posterior_class = NormalizedLocationPosterior if cfg.get('normalized_ba_density', False) else POST_APPROX
+    post = posterior_class(n_stage=h,n_design=2,n_obs=1,n_pois=[4],model_weight=0,
         poi_weight=1,goal_weight=0,n_mixture=8,mu_bounds={'poi':[[[-6,6]]*4]},
         max_sigmas={'poi':[[1.]*4]},truncnorm_info={'poi':[None]},prior=model,
         n_incre=h,share_interm_net=False,use_NFs=False,activate=nn.ReLU,
@@ -128,11 +151,7 @@ def validate(a,cfg):
             x=post.form_input(h-1,ds,ys)
             gain=post.log_poi_post(stage=h-1,params=truth,inputs=x)-a.prior.log_poi_prior(truth)
             gmm=post.poi_post_nets[h-1][0]
-            feats=gmm.feature_net(x)
-            lw=gmm.weight_net(feats)
-            mu=gmm.mu_net(feats).sigmoid().reshape(n,8,4)
-            mu=mu*(gmm.mu_bounds[:,1]-gmm.mu_bounds[:,0])+gmm.mu_bounds[:,0]
-            sd=gmm.sigma_net(feats).sigmoid().reshape(n,8,4)*gmm.max_sigmas+1e-5
+            lw,mu,sd=mixture_components(gmm,x)
             pit=(lw.exp()[:,:,None]*torch.special.ndtr((truth[:,None]-mu)/sd)).sum(1)
             coverage=((pit>.05)&(pit<.95)).float().mean()
             result[name]=dict(gain=[gain.mean().item()],terminal_gain_se=gain.std().item()/math.sqrt(n),
@@ -182,6 +201,8 @@ class TrainingStop(Exception):
 
 def run(args):
     cfg,base,native=settings()
+    cfg['normalized_expert_fusion'] = getattr(args, 'normalized_expert_fusion', False)
+    cfg['normalized_ba_density'] = getattr(args, 'normalized_ba_density', False)
     if getattr(args, 'uniform_expert_start', False):
         cfg['uniform_start_updates'] = cfg['guided_updates']
         if not 0 < cfg['uniform_start_updates'] < cfg['updates']:
@@ -212,6 +233,10 @@ def run(args):
         campaign += '_undiscounted_design'
     if 'uniform_start_updates' in cfg:
         campaign += '_uniform_expert_start'
+    if cfg['normalized_expert_fusion']:
+        campaign += '_normalized_fusion'
+    if cfg['normalized_ba_density']:
+        campaign += '_normalized_density'
     if report_only:
         campaign += '_report_only'
     folder=allocate_run(args.experiments,campaign,args.horizon,[method])
@@ -296,6 +321,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--horizon',type=int,required=True,choices=[15,30])
     parser.add_argument('--task-initialized-routing',action='store_true')
+    parser.add_argument('--normalized-expert-fusion', action='store_true')
+    parser.add_argument('--normalized-ba-density', action='store_true')
     parser.add_argument('--uniform-expert-start', action='store_true')
     parser.add_argument('--undiscounted-design', action='store_true')
     parser.add_argument('--critic-route-control', action='store_true')

@@ -42,6 +42,13 @@ case "${2:-}" in
     --report-only) args+=(--posterior-validation-mode report-only) ;;
     *) echo "Unknown campaign option: $2" >&2; exit 2 ;;
 esac
+# Optional, separately recorded corrections for matched learned/uniform campaigns.
+for correction in "${@:3}"; do
+    case "$correction" in
+        --normalized-expert-fusion|--normalized-ba-density) args+=("$correction") ;;
+        *) echo "Unknown correction: $correction" >&2; exit 2 ;;
+    esac
+done
 if ((cell % 2)); then args+=(--uniform); fi
 module load PyTorch/2.1.2-foss-2023a-CUDA-12.1.1 tqdm/4.66.1-GCCcore-12.3.0 scikit-learn/1.3.1-gfbf-2023a
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
@@ -57,6 +64,10 @@ if [[ ${2:-} == --stage-peer-credit ]]; then tests+=(tools.tests.test_ba_stage_p
 if [[ ${2:-} == --critic-route-control ]]; then tests+=(tools.tests.test_ba_stage_peer tools.tests.test_ba_critic_control); fi
 if [[ ${2:-} == --undiscounted-design ]]; then tests+=(tools.tests.test_undiscounted_design); fi
 if [[ ${2:-} == --uniform-expert-start ]]; then tests+=(tools.tests.test_uniform_expert_start tools.tests.test_undiscounted_design); fi
+if (( $# > 2 )); then
+    sha256sum --quiet -c "$campaign/source.sha256"
+    tests+=(tools.tests.test_native_ba_mechanism tools.tests.test_native_ba_gradient)
+fi
 V6_TEST_DEVICE=cuda python3 -m unittest "${tests[@]}" > "$campaign/smoke-$cell.log" 2>&1
 exec python3 -m tools.moe_sboed.v6.native_collaborative --horizon "$horizon" "${args[@]}" \
     --bank-dir "$bank" --experiments "$root" --receipt "$campaign/full-$cell" \

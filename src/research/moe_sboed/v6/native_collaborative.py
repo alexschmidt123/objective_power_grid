@@ -17,6 +17,7 @@ class NativeCollaborativeActor(nn.Module):
         super().__init__()
         self.horizon = horizon
         self.uniform = uniform
+        self.normalized_fusion = cfg.get("normalized_expert_fusion", False)
         self.encoder = nn.Sequential(nn.Linear(horizon + 3*(horizon-1), 128), nn.ReLU(),
                                      nn.Linear(128, 128), nn.ReLU())
         self.experts = nn.ModuleList()
@@ -49,17 +50,33 @@ class NativeCollaborativeActor(nn.Module):
             return self.router(encoded)
         return (10 * torch.tanh(self.router(encoded) / 10)) @ self.basis
 
+    def fusion_features(self, encoded):
+        raw = torch.stack([expert(encoded) for expert in self.experts], -2)
+        if not self.normalized_fusion:
+            return raw
+        # Each column block is the original decoder's private expert projection.
+        # Normalize before applying the gate so its magnitude survives normalization.
+        weight = self.decision[0].weight.unflatten(1, (len(self.experts), raw.size(-1)))
+        projected = torch.einsum("...ek,hek->...eh", raw, weight)
+        return F.layer_norm(projected, (projected.size(-1),), eps=1e-5)
+
+    def decode_slots(self, slots):
+        if not self.normalized_fusion:
+            return self.decision(slots)
+        hidden = slots.unflatten(-1, (len(self.experts), -1)).sum(-2)
+        return self.decision[2](F.relu(hidden + self.decision[0].bias))
+
     def routing_state(self, x, encoded, features):
         if not isinstance(self.router, EffectRouter):
             return encoded
-        shifts = design_shifts(features, self.decision, lambda z: -4 + 8*z.sigmoid())
+        shifts = design_shifts(features, self.decode_slots, lambda z: -4 + 8*z.sigmoid())
         self.probe_decodes += 5 * (x.numel() // x.size(-1))
         rem = (x[..., :self.horizon] @ self.remaining).unsqueeze(-1)
         return torch.cat((encoded, rem, shifts), -1)
 
     def weighted_slots(self, x, eps=None):
         encoded = self.encoder(x)
-        features = torch.stack([expert(encoded) for expert in self.experts], -2)
+        features = self.fusion_features(encoded)
         if self.uniform:
             gates = torch.full_like(features[...,0], .25)
         else:
@@ -70,7 +87,7 @@ class NativeCollaborativeActor(nn.Module):
         return (gates.unsqueeze(-1)*features).flatten(-2)
 
     def action(self, x, eps):
-        return -4 + 8*self.decision(self.weighted_slots(x, eps)).sigmoid()
+        return -4 + 8*self.decode_slots(self.weighted_slots(x, eps)).sigmoid()
 
     def forward(self, x):
         eps = None
@@ -95,7 +112,8 @@ class SharedExpertCritic(nn.Module):
         # and Polyak updates. Target critics receive the target actor's read method.
         self.read_slots = actor.weighted_slots
         self.design_dim = design_dim
-        slot_dim = actor.decision[0].in_features
+        slot_dim = (len(actor.experts)*actor.decision[0].out_features if actor.normalized_fusion
+                    else actor.decision[0].in_features)
         self.value = nn.Sequential(nn.Linear(slot_dim + design_dim, 128), nn.ReLU(),
                                    nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 1))
 
@@ -203,7 +221,7 @@ def route_critic_pair(actor, critic, history, features, mean, eps, noise):
         perturbation = torch.stack((eps, -eps), dim=1).detach()
         gates = ((center[:, None] + actor.sigma * perturbation) @ actor.basis.T).softmax(-1)
         slots = (gates[..., None] * features.detach()[:, None]).flatten(-2)
-        designs = (-4 + 8*actor.decision(slots).sigmoid() + noise.detach()[:, None]).clamp(-4,4)
+        designs = (-4 + 8*actor.decode_slots(slots).sigmoid() + noise.detach()[:, None]).clamp(-4,4)
         state = history.detach()[:, None].expand(-1,2,-1)
         values = critic(torch.cat((state, designs), -1).flatten(0,1)).reshape(-1,2)
         slope, = torch.autograd.grad(values.sum() * .5, center)
@@ -313,7 +331,7 @@ class RoutedNative(PGvsOED):
         actor = self.actor_net
         encoded = actor.encoder(x)
         if isinstance(actor.router, EffectRouter):
-            features = torch.stack([e(encoded) for e in actor.experts], -2)
+            features = actor.fusion_features(encoded)
             encoded = actor.routing_state(x, encoded, features)
         if with_critic:
             # Remove the critic's likelihood-weighted score contribution and
