@@ -64,13 +64,17 @@ def initialize_experts(encoder, experts, horizon, hypothesis_seed):
                 fresh_training_episodes=0, inherited_checkpoints=0)
 
 
-def design_shifts(features, head, feasible):
+def soft_probe_logits(features, head):
     """One batched head call for uniform and four double-odds soft preferences."""
     g = features.new_full((5, 4), .2)
     g[0] = .25
     g[1:].diagonal().fill_(.4)
     slots = (features.unsqueeze(-3) * g[..., None]).flatten(-2)
-    actions = feasible(head(slots))
+    return head(slots)
+
+
+def design_shifts(features, head, feasible):
+    actions = feasible(soft_probe_logits(features, head))
     return ((actions[..., 1:, :] - actions[..., :1, :]) / 4).flatten(-2)
 
 

@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .task_initialized_routing import EffectRouter, design_shifts, initialize_experts
+from .task_initialized_routing import EffectRouter, initialize_experts, soft_probe_logits
 from src.research.vendor.vsoed.pg_vsoed import PGvsOED
 from tools.moe_sboed.v6.information_experts import group_stages
 
@@ -35,11 +35,15 @@ class NativeCollaborativeActor(nn.Module):
         self.register_buffer('basis', basis / basis.norm(dim=0))
         self.calibration = None
         self.probe_decodes = 0
+        self.reference_decodes = 0
+        self.relative_route = cfg.get("relative_route", False)
         if cfg.get('task_initialized_routing', False):
             self.router = EffectRouter(129, self.basis)
             self.router.requires_grad_(False)
             self.calibration = initialize_experts(self.encoder, self.experts, horizon, cfg['hypothesis_seed'])
             self.register_buffer('remaining', torch.arange(horizon, 0, -1).to(self.basis) / horizon)
+        if self.relative_route and not isinstance(self.router, EffectRouter):
+            raise ValueError("Relative routing requires the task-initialized routing probes")
         self.sigma = cfg['router_sigma_start']
         self.stream = None
         self.record = None
@@ -49,28 +53,49 @@ class NativeCollaborativeActor(nn.Module):
             return self.router(encoded)
         return (10 * torch.tanh(self.router(encoded) / 10)) @ self.basis
 
-    def routing_state(self, x, encoded, features):
+    def relative_logits(self, logits, uniform):
+        # Measure the gate-induced response relative to an expert's 1/K share.
+        return uniform + len(self.experts) * (logits - uniform)
+
+    def _state_and_reference(self, x, encoded, features):
         if not isinstance(self.router, EffectRouter):
-            return encoded
-        shifts = design_shifts(features, self.decision, lambda z: -4 + 8*z.sigmoid())
+            return encoded, None
+        probe = soft_probe_logits(features, self.decision)
+        reference = probe[..., 0, :]
+        if self.relative_route:
+            probe = self.relative_logits(probe, reference.unsqueeze(-2))
+        actions = -4 + 8 * probe.sigmoid()
+        shifts = ((actions[..., 1:, :] - actions[..., :1, :]) / 4).flatten(-2)
         self.probe_decodes += 5 * (x.numel() // x.size(-1))
         rem = (x[..., :self.horizon] @ self.remaining).unsqueeze(-1)
-        return torch.cat((encoded, rem, shifts), -1)
+        return torch.cat((encoded, rem, shifts), -1), reference
 
-    def weighted_slots(self, x, eps=None):
+    def routing_state(self, x, encoded, features):
+        return self._state_and_reference(x, encoded, features)[0]
+
+    def _slots_and_reference(self, x, eps):
         encoded = self.encoder(x)
         features = torch.stack([expert(encoded) for expert in self.experts], -2)
         if self.uniform:
-            gates = torch.full_like(features[...,0], .25)
-        else:
-            logits = self.mean(self.routing_state(x, encoded, features))
-            if eps is not None:
-                logits = logits + self.sigma * eps
-            gates = (logits @ self.basis.T).softmax(-1)
-        return (gates.unsqueeze(-1)*features).flatten(-2)
+            return (features * .25).flatten(-2), None
+        state, reference = self._state_and_reference(x, encoded, features)
+        logits = self.mean(state)
+        if eps is not None:
+            logits = logits + self.sigma * eps
+        gates = (logits @ self.basis.T).softmax(-1)
+        return (gates.unsqueeze(-1) * features).flatten(-2), reference
+
+    def weighted_slots(self, x, eps=None):
+        return self._slots_and_reference(x, eps)[0]
+
+    def decode(self, slots, reference):
+        logits = self.decision(slots)
+        if self.relative_route and not self.uniform:
+            logits = self.relative_logits(logits, reference)
+        return -4 + 8 * logits.sigmoid()
 
     def action(self, x, eps):
-        return -4 + 8*self.decision(self.weighted_slots(x, eps)).sigmoid()
+        return self.decode(*self._slots_and_reference(x, eps))
 
     def forward(self, x):
         eps = None
@@ -195,14 +220,19 @@ def peer_centered_credit(weights, gains, stages, horizon):
     return centered, raw
 
 
-def route_critic_pair(actor, critic, history, features, mean, eps, noise):
+def route_critic_pair(actor, critic, history, features, mean, eps, noise, reference=None):
     """Predicted returns and the mean-route derivative at both antithetic actions."""
     with torch.enable_grad():
         center = mean.detach().requires_grad_(True)
         perturbation = torch.stack((eps, -eps), dim=1).detach()
         gates = ((center[:, None] + actor.sigma * perturbation) @ actor.basis.T).softmax(-1)
         slots = (gates[..., None] * features.detach()[:, None]).flatten(-2)
-        designs = (-4 + 8*actor.decision(slots).sigmoid() + noise.detach()[:, None]).clamp(-4,4)
+        if actor.relative_route and reference is None:
+            reference = actor.decision((features.detach() * .25).flatten(-2))
+            actor.reference_decodes += len(features)
+        if reference is not None:
+            reference = reference.detach().unsqueeze(1)
+        designs = (actor.decode(slots, reference) + noise.detach()[:, None]).clamp(-4,4)
         state = history.detach()[:, None].expand(-1,2,-1)
         values = critic(torch.cat((state, designs), -1).flatten(0,1)).reshape(-1,2)
         slope, = torch.autograd.grad(values.sum() * .5, center)
@@ -300,14 +330,14 @@ class RoutedNative(PGvsOED):
         encoded = actor.encoder(x)
         if isinstance(actor.router, EffectRouter):
             features = torch.stack([e(encoded) for e in actor.experts], -2)
-            encoded = actor.routing_state(x, encoded, features)
+            encoded, reference = actor._state_and_reference(x, encoded, features)
         if with_critic:
             # Remove the critic's likelihood-weighted score contribution and
             # restore its expected derivative through the Gaussian route.
             # This identity also holds for an inaccurate or discounted critic.
             innovation = eps[rows, stages]
             values, slope = route_critic_pair(actor, self.critic_net, x, features,
-                                              actor.mean(encoded), innovation, noise[rows, stages])
+                                              actor.mean(encoded), innovation, noise[rows, stages], reference)
             control, _ = peer_centered_credit(weights, values.double(), stages, self.n_stage)
             original = innovation * credit[:, None] / actor.sigma
             credit = credit - control

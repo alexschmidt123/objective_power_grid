@@ -183,6 +183,9 @@ class TrainingStop(Exception):
 def run(args):
     cfg,base,native=settings()
     cfg['task_initialized_routing'] = getattr(args, 'task_initialized_routing', False)
+    cfg['relative_route'] = getattr(args, 'relative_route', False)
+    if cfg['relative_route'] and not cfg['task_initialized_routing']:
+        raise ValueError('Relative routing requires task-initialized routing')
     cfg['stage_peer_credit'] = getattr(args, 'stage_peer_credit', False)
     if cfg['stage_peer_credit'] and (args.uniform or not cfg['task_initialized_routing'] or args.shared_expert_critic):
         raise ValueError('Stage peer credit requires the learned task-initialized actor and native critic')
@@ -200,6 +203,8 @@ def run(args):
         campaign += '_stage_peer_credit'
     if cfg['critic_route_control']:
         campaign += '_critic_control'
+    if cfg['relative_route']:
+        campaign += '_relative_route'
     if report_only:
         campaign += '_report_only'
     folder=allocate_run(args.experiments,campaign,args.horizon,[method])
@@ -259,6 +264,7 @@ def run(args):
          auxiliary_hypothesis_likelihoods=a.tasks.query_count,validation_episodes=2*checks*cfg['validation_cases'],
          replay_likelihoods=a.replay_likelihoods,replay_posterior_rows=a.replay_posterior_rows,
          router_probe_head_decodes=a.actor_net.probe_decodes+a.actor_target_net.probe_decodes,
+         additional_uniform_reference_decodes=a.actor_net.reference_decodes+a.actor_target_net.reference_decodes,
          router_critic_design_rows=a.route_critic_rows,
          design_updates=step,critic_updates=step*cfg['critic_updates'],router_updates=a.route_steps,
          posterior_updates=step*cfg['posterior_updates']*a.n_stage,
@@ -283,6 +289,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--horizon',type=int,required=True,choices=[15,30])
     parser.add_argument('--task-initialized-routing',action='store_true')
+    parser.add_argument('--relative-route', action='store_true')
     parser.add_argument('--critic-route-control', action='store_true')
     parser.add_argument('--stage-peer-credit', action='store_true')
     parser.add_argument('--uniform',action='store_true')
