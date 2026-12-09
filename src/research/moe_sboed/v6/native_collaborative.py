@@ -212,6 +212,16 @@ def route_critic_pair(actor, critic, history, features, mean, eps, noise):
 
 class RoutedNative(PGvsOED):
     """Collect route and exploration innovations only on fresh training episodes."""
+    def train(self, *args, **kwargs):
+        # asses() also runs before update zero to populate replay. Keep the phase
+        # active through actor/target updates, then restore the deployment policy.
+        self.use_uniform_start = self.cfg.get('uniform_start_updates', 0) > 0
+        try:
+            return super().train(*args, **kwargs)
+        finally:
+            self.use_uniform_start = False
+            self.actor_net.uniform = self.actor_target_net.uniform = self.fixed_uniform
+
     def design_perturbation(self, designs, scale):
         noise = super().design_perturbation(designs,scale)
         if self.exploration_trace is not None:
@@ -221,6 +231,9 @@ class RoutedNative(PGvsOED):
     def asses(self, *args, **kwargs):
         # The native trainer first initializes replay, then generates one fresh batch per update.
         actor = self.actor_net
+        if self.use_uniform_start:
+            uniform = self.fixed_uniform or self.update < self.cfg['uniform_start_updates']
+            actor.uniform = self.actor_target_net.uniform = uniform
         progress = self.update / max(1,self.n_update-1)
         actor.sigma = self.cfg['router_sigma_start']*(1-progress)+self.cfg['deployment_sigma']*progress
         self.actor_target_net.sigma = actor.sigma
@@ -320,6 +333,8 @@ class RoutedNative(PGvsOED):
         return credit.to(ds),encoded
 
     def install_actor(self,cfg,uniform):
+        self.fixed_uniform = uniform
+        self.use_uniform_start = False
         self.cfg = cfg
         device = next(self.actor_net.parameters()).device
         with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):

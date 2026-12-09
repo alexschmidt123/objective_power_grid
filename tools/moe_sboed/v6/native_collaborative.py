@@ -182,6 +182,10 @@ class TrainingStop(Exception):
 
 def run(args):
     cfg,base,native=settings()
+    if getattr(args, 'uniform_expert_start', False):
+        cfg['uniform_start_updates'] = cfg['guided_updates']
+        if not 0 < cfg['uniform_start_updates'] < cfg['updates']:
+            raise ValueError('Uniform expert preparation must end before design training finishes')
     if getattr(args, 'undiscounted_design', False):
         # Only the design critic's Bellman target changes. Preserve expert task four.
         cfg['auxiliary_discount'] = cfg['discount']
@@ -206,6 +210,8 @@ def run(args):
         campaign += '_critic_control'
     if getattr(args, 'undiscounted_design', False):
         campaign += '_undiscounted_design'
+    if 'uniform_start_updates' in cfg:
+        campaign += '_uniform_expert_start'
     if report_only:
         campaign += '_report_only'
     folder=allocate_run(args.experiments,campaign,args.horizon,[method])
@@ -266,13 +272,14 @@ def run(args):
          replay_likelihoods=a.replay_likelihoods,replay_posterior_rows=a.replay_posterior_rows,
          router_probe_head_decodes=a.actor_net.probe_decodes+a.actor_target_net.probe_decodes,
          router_critic_design_rows=a.route_critic_rows,
+         uniform_start_updates_completed=min(step,cfg.get('uniform_start_updates',0)),
          design_updates=step,critic_updates=step*cfg['critic_updates'],router_updates=a.route_steps,
          posterior_updates=step*cfg['posterior_updates']*a.n_stage,
          validation_simulator_interactions=2*checks*cfg['validation_cases']*a.n_stage,
          peak_gpu_bytes=torch.cuda.max_memory_allocated(),peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
          process_cpu_seconds=time.process_time(),profile_charge_seconds=args.charged_seconds))
     if status=='completed':
-        assert step==cfg['updates'] and a.route_steps==(0 if args.uniform else step)
+        assert step==cfg['updates'] and a.route_steps==(0 if args.uniform else step-cfg.get('uniform_start_updates',0))
     should_evaluate = status == 'completed' or (report_only and status == 'budget_stop')
     if should_evaluate:
         if not all(p.isfinite().all().item() for p in a.actor_net.parameters()):
@@ -289,6 +296,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--horizon',type=int,required=True,choices=[15,30])
     parser.add_argument('--task-initialized-routing',action='store_true')
+    parser.add_argument('--uniform-expert-start', action='store_true')
     parser.add_argument('--undiscounted-design', action='store_true')
     parser.add_argument('--critic-route-control', action='store_true')
     parser.add_argument('--stage-peer-credit', action='store_true')
