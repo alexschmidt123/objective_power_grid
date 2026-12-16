@@ -23,8 +23,69 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4
 root="$HOME/objective_power_grid/experiments"
 bank="$root/_legacy_archive/temp_research_20261115/scratch_runs/moe_hec_v2_icml_20261109/evaluation"
 cfg=configs/moe_sboed/v6/collaborative_soft.yaml
+runner=(bash run.sh --moe-sboed-v6 --collaborative-soft)
 prior_seconds=0
-if [[ ${2:-} == --joint8k ]]; then
+if [[ ${2:-} == --shared-feature-cycle || ${2:-} == --shared-feature-cycle-prefix15 || ${2:-} == --shared-feature-cycle-prefix15-10k || ${2:-} == --shared-feature-two-phase-10k ]]; then
+    [[ $i == 0 || $i == 2 ]] || exit 2
+    sha256sum --quiet -c "$campaign/source.sha256"
+    read -r prior_seconds < "$campaign/preparation-seconds"
+    module load tqdm/4.66.1-GCCcore-12.3.0 scikit-learn/1.3.1-gfbf-2023a
+    cfg=configs/moe_sboed/v6/shared_feature_cycle_spce.yaml
+    smoke=tools.tests.test_shared_feature_cycle
+    if [[ $2 == --shared-feature-two-phase-10k ]]; then
+        smoke=tools.tests.test_shared_feature_two_phase
+        cfg="configs/moe_sboed/v6/shared_feature_two_phase_t${h}_spce_10k.yaml"
+    elif [[ $2 == --shared-feature-cycle-prefix15-10k ]]; then
+        if [[ $i == 0 ]]; then
+            cfg=configs/moe_sboed/v6/shared_feature_cycle_t15_spce_10k.yaml
+        else
+            cfg=configs/moe_sboed/v6/shared_feature_cycle_prefix15_spce_10k.yaml
+        fi
+    elif [[ $2 == --shared-feature-cycle-prefix15 ]]; then
+        [[ $i == 2 ]] || exit 2
+        cfg=configs/moe_sboed/v6/shared_feature_cycle_prefix15_spce.yaml
+    fi
+    V6_TEST_DEVICE=cuda python3 -m unittest "$smoke" > "$campaign/smoke-$i.log" 2>&1
+    runner=(python3 -m tools.moe_sboed.v6.shared_feature_cycle)
+elif [[ ${2:-} == --joint-direct-spce || ${2:-} == --frozen-expert-gate || ${2:-} == --candidate-query-gate || ${2:-} == --zero-query-gate || ${2:-} == --separate-rl || ${2:-} == --interleaved-rl ]]; then
+    if [[ ${2:-} == --interleaved-rl ]]; then
+        (( i < 4 )) || exit 2
+        cfg=configs/moe_sboed/v6/native_interleaved_rl_spce.yaml
+        smoke=tools.tests.test_interleaved_rl
+    elif [[ ${2:-} == --separate-rl ]]; then
+        (( i < 4 )) || exit 2
+        cfg=configs/moe_sboed/v6/native_separate_rl_spce.yaml
+        smoke=tools.tests.test_separate_rl
+    elif [[ ${2:-} == --zero-query-gate ]]; then
+        (( i < 4 )) || exit 2
+        cfg=configs/moe_sboed/v6/native_zero_query_gate_spce.yaml
+        smoke=tools.tests.test_zero_query_gate
+    elif [[ ${2:-} == --candidate-query-gate ]]; then
+        [[ $i == 0 || $i == 2 ]] || exit 2
+        cfg=configs/moe_sboed/v6/native_candidate_query_gate_spce.yaml
+        smoke=tools.tests.test_candidate_design_queries
+    elif [[ ${2:-} == --frozen-expert-gate ]]; then
+        (( i < 4 )) || exit 2
+        cfg=configs/moe_sboed/v6/native_frozen_expert_gate_spce.yaml
+        smoke=tools.tests.test_frozen_expert_gate
+    else
+        [[ $i == 0 || $i == 2 ]] || exit 2
+        cfg=configs/moe_sboed/v6/native_joint_direct_spce.yaml
+        smoke=tools.tests.test_joint_direct_spce
+    fi
+    sha256sum --quiet -c "$campaign/source.sha256"
+    read -r prior_seconds < "$campaign/preparation-seconds"
+    module load tqdm/4.66.1-GCCcore-12.3.0 scikit-learn/1.3.1-gfbf-2023a
+    V6_TEST_DEVICE=cuda python3 -m unittest "$smoke" > "$campaign/smoke-$i.log" 2>&1
+    runner=(python3 -m tools.moe_sboed.v6.joint_direct_spce)
+    if [[ ${2:-} == --candidate-query-gate ]]; then
+        runner=(python3 -m tools.moe_sboed.v6.candidate_query_gate)
+    elif [[ ${2:-} == --zero-query-gate ]]; then
+        runner=(python3 -m tools.moe_sboed.v6.zero_query_gate)
+    elif [[ ${2:-} == --separate-rl || ${2:-} == --interleaved-rl ]]; then
+        runner=(python3 -m tools.moe_sboed.v6.separate_rl)
+    fi
+elif [[ ${2:-} == --joint8k ]]; then
     [[ $i == 2 || $i == 3 ]] || exit 2
     cfg=configs/moe_sboed/v6/collaborative_soft_t30_joint8k.yaml
 elif [[ ${2:-} == --design-contribution ]]; then
@@ -39,12 +100,41 @@ elif [[ ${2:-} == --prefix15 ]]; then
 elif [[ ${2:-} == --expert-tasks-8k ]]; then
     [[ $i == 2 || $i == 3 ]] || exit 2
     cfg=configs/moe_sboed/v6/collaborative_soft_t30_expert_tasks_8k.yaml
-elif [[ ${2:-} == --task-initialized-routing ]]; then
+elif [[ ${2:-} == --uniform-design-episodes ]]; then
+    [[ $i == 0 || $i == 2 ]] || exit 2
+    sha256sum --quiet -c "$campaign/source.sha256"
+    read -r prior_seconds < "$campaign/prior-seconds-$i"
+    [[ $prior_seconds =~ ^[0-9]+$ ]]
+    module load tqdm/4.66.1-GCCcore-12.3.0 scikit-learn/1.3.1-gfbf-2023a
+    V6_TEST_DEVICE=cuda python3 -m unittest tools.tests.test_uniform_design_episodes > "$campaign/smoke-$i.log" 2>&1
+    cfg=configs/moe_sboed/v6/collaborative_shared_features_uniform_design.yaml
+elif [[ ${2:-} == --crossfit-credit ]]; then
+    [[ $i == 0 || $i == 2 ]] || exit 2
+    sha256sum --quiet -c "$campaign/source.sha256"
+    module load tqdm/4.66.1-GCCcore-12.3.0 scikit-learn/1.3.1-gfbf-2023a
+    V6_TEST_DEVICE=cuda python3 -m unittest tools.tests.test_crossfit_entropy_credit > "$campaign/smoke-$i.log" 2>&1
+    cfg=configs/moe_sboed/v6/collaborative_shared_features_crossfit_credit.yaml
+elif [[ ${2:-} == --task-initialized-routing || ${2:-} == --shared-feature-coordination || ${2:-} == --action-discrimination || ${2:-} == --quadratic-routing || ${2:-} == --prospective-tasks ]]; then
     (( i < 4 )) || exit 2
     sha256sum --quiet -c "$campaign/source.sha256"
     module load tqdm/4.66.1-GCCcore-12.3.0 scikit-learn/1.3.1-gfbf-2023a
-    V6_TEST_DEVICE=cuda python3 -m unittest tools.tests.test_task_initialized_v6.TaskInitializedTests.test_direct_pair > "$campaign/smoke-$i.log" 2>&1
-    cfg=configs/moe_sboed/v6/collaborative_task_init_effect_router.yaml
+    if [[ $2 == --prospective-tasks ]]; then
+        cfg=configs/moe_sboed/v6/collaborative_prospective_tasks.yaml
+        smoke=tools.tests.test_prospective_expert_tasks
+    elif [[ $2 == --quadratic-routing ]]; then
+        cfg=configs/moe_sboed/v6/collaborative_quadratic_routing.yaml
+        smoke=tools.tests.test_quadratic_routing
+    elif [[ $2 == --action-discrimination ]]; then
+        cfg=configs/moe_sboed/v6/collaborative_action_discrimination.yaml
+        smoke=tools.tests.test_action_discrimination
+    elif [[ $2 == --shared-feature-coordination ]]; then
+        cfg=configs/moe_sboed/v6/collaborative_shared_features.yaml
+        smoke=tools.tests.test_shared_feature_coordination.SharedFeatureCoordination.test_direct_spce_train_and_control
+    else
+        cfg=configs/moe_sboed/v6/collaborative_task_init_effect_router.yaml
+        smoke=tools.tests.test_task_initialized_v6.TaskInitializedTests.test_direct_pair
+    fi
+    V6_TEST_DEVICE=cuda python3 -m unittest "$smoke" > "$campaign/smoke-$i.log" 2>&1
 elif [[ ${2:-} == --single-phase-8k ]]; then
     (( i < 4 )) || exit 2
     cfg="configs/moe_sboed/v6/collaborative_soft_t${h}_single_phase_8k.yaml"
@@ -58,8 +148,8 @@ elif [[ -n ${2:-} ]]; then
     [[ $prior_seconds =~ ^[1-9][0-9]*$ ]] || exit 2
     printf '%s %s\n' "${prior_id}_$i" "$prior_seconds" > "$campaign/prior-charge-$i"
 fi
-args=(--config "$cfg" --moe-sboed-v6 --collaborative-soft --method "$method" --horizon "$h" --estimator "$estimator" --experiments "$root" --bank-dir "$bank")
-bash run.sh "${args[@]}" --profile --receipt "$campaign/profile-$i"
+args=(--config "$cfg" --method "$method" --horizon "$h" --estimator "$estimator" --experiments "$root" --bank-dir "$bank")
+"${runner[@]}" "${args[@]}" --profile --receipt "$campaign/profile-$i"
 charged=$(( $(date +%s) - started + prior_seconds ))
 # Fresh process and RNG state for training. Both processes use this one H100 allocation.
 python3 - "$campaign" "$i" "$charged" "$cfg" <<'PY'
@@ -77,4 +167,4 @@ if not math.isfinite(estimate) or estimate <= 0 or estimate > remaining:
                        available_training_seconds=remaining, profile_charge_seconds=int(charged)), f)
     sys.exit(3)
 PY
-exec bash run.sh "${args[@]}" --charged-seconds "$charged" --receipt "$campaign/full-$i"
+exec "${runner[@]}" "${args[@]}" --charged-seconds "$charged" --receipt "$campaign/full-$i"

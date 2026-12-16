@@ -37,7 +37,7 @@ class LocationQueries(GaussianLocationChannel):
 
     def score_factors(self, nodes, design, directions, history):
         # Analytic derivative of the original location mean, divided by noise SD.
-        delta = nodes.unflatten(-1, (-1, 2)) - design[:, None, None]
+        delta = nodes.unflatten(-1, (-1, 2)) - design[..., None, None, :]
         inv = (delta.square().sum(-1) + 1e-4).reciprocal()
         grad = (-2 * delta * inv.square()[..., None] /
                 (.1 + inv.sum(-1))[..., None, None]).flatten(-2) / self.sigma
@@ -357,13 +357,18 @@ class InformationExperts(nn.Module):
 
 
 @torch.no_grad()
-def grouped_credit(net,path,eps,sigma,stages,mode,negatives,*,remaining_entropy=False):
+def grouped_credit(net,path,eps,sigma,stages,mode,negatives,*,remaining_entropy=False,entropy_peer_group=None,factual_log_sums=None):
     """Vectorize independent stage choices. Evaluate alternate actions only on active suffixes."""
     from .channel_coordination import posterior_branch_credit
     theta=path['truth']
     particles=theta[:,None] if negatives is None else torch.cat((theta[:,None],negatives),1)
-    prefix=theta.new_zeros(particles.shape[:2])
-    positive=torch.zeros_like(prefix)
+    if factual_log_sums is None:
+        prefix = theta.new_zeros(particles.shape[:2])
+        positive = torch.zeros_like(prefix)
+    else:
+        prefix, positive = factual_log_sums
+        if mode != 'spce' or prefix.shape != particles.shape[:2] or positive.shape != prefix.shape:
+            raise ValueError('Expected full sPCE prefix and suffix log likelihoods for each particle')
     negative=torch.zeros_like(prefix)
     state=net.initial(len(theta))
     history=[]
@@ -371,25 +376,40 @@ def grouped_credit(net,path,eps,sigma,stages,mode,negatives,*,remaining_entropy=
     stage=torch.tensor(stages)
     device=theta.device
     for t,(x,y) in enumerate(zip(path['actions'],path['observations'])):
-        factual=net.model.log_channel(particles,x[:,None],y[:,None])
-        net.calls['router_replay_likelihoods']+=factual.numel()
+        if factual_log_sums is None:
+            factual = net.model.log_channel(particles, x[:,None], y[:,None])
+            net.calls['router_replay_likelihoods'] += factual.numel()
+            before = (stage>t).to(device)[:,None]
+            prefix += before*factual
+            positive += (~before)*factual
         active=(stage<=t).nonzero().flatten()
         index=active.to(device)
-        before=(stage>t).to(device)[:,None]
-        prefix+=before*factual
-        positive+=(~before)*factual
         other=x
+        replay_y=y
         if len(active):
             sign=torch.where(stage[active]==t,-1,1).to(device)[:,None]
             adaptive,_=net.step(tuple(s[index] for s in state),[p[index] for p in history],
                                 t,eps[index,t]*sign,sigma)
             other=x.index_copy(0,index,adaptive)
-            ll=net.model.log_channel(particles[index],adaptive[:,None],y[index,None])
+            active_y = y[index]
+            if hasattr(net, 'replay_observation'):
+                factual_hidden = path['belief_states'][index,t-1] if t else state[1][index]
+                active_y = net.replay_observation(active_y, factual_hidden, x[index],
+                                                  state[1][index], adaptive, t)
+                replay_y = y.index_copy(0,index,active_y)
+            ll=net.model.log_channel(particles[index],adaptive[:,None],active_y[:,None])
             negative[index]+=ll
             net.calls['router_replay_likelihoods']+=ll.numel()
         history.append(other)
-        state=net.observe(state,net.model.token(other,y))
+        state=net.observe(state,net.model.token(other,replay_y))
     pair=torch.stack((positive,negative),1)
+    if entropy_peer_group is not None:
+        if mode != 'spce':
+            raise ValueError('Cross-fitted entropy credit requires sPCE')
+        rows = torch.arange(len(theta), device=device)
+        score_norm2 = eps[rows, stage.to(device)].square().sum(-1)
+        return posterior_branch_credit(prefix, pair, remaining_entropy=remaining_entropy,
+                                       entropy_peer_group=entropy_peer_group, score_norm2=score_norm2)
     if mode=='spce':
         return posterior_branch_credit(prefix,pair,remaining_entropy=remaining_entropy)
     if remaining_entropy:

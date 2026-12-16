@@ -173,7 +173,10 @@ def main():
     ap.add_argument('--receipt',type=Path,required=True)
     ap.add_argument('--charged-seconds',type=float,default=0.)
     args=ap.parse_args()
-    start=clock(); cfg=yaml.safe_load(args.config.read_text())
+    from src.research.v6_retirement import check_training
+    cfg=yaml.safe_load(args.config.read_text())
+    check_training(args.config, cfg)
+    start=clock()
     base,arrays,protocol=locked(cfg,args.bank_dir)
     device=torch.device('cuda')
     net=make(cfg,base,args.method.endswith('uniform'),device)

@@ -35,6 +35,12 @@ def guard(argv):
  if cfgpath and Path(cfgpath).is_file():
   cfg=yaml.safe_load(Path(cfgpath).read_text()) or {}
   if cfg.get('project_scope')=='LEGACY_EXCLUDED_FROM_CURRENT_PROJECT':raise LegacyExcluded('Historical configuration is archived, not an active project workflow: '+cfgpath)
+ from src.research.v6_retirement import check_training
+ # Evaluation has its own dispatch. An explicit training flag takes precedence.
+ training_flags = {'--collaborative-soft','--native-collaborative','--staged-information',
+                   '--independent-information','--routing-specialization','--profile'}
+ if '--evaluate' not in argv or training_flags.intersection(argv):
+  check_training(cfgpath, cfg, argv)
  if '--moe-sboed-v6' in argv:
   if cfg.get('implementation')!='moe_sboed_v6' or cfg.get('system')!='location_finding':
    raise ValueError('V6 requires its explicit location configuration')

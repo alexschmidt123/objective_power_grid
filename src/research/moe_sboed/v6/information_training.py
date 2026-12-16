@@ -4,14 +4,15 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 
-def trajectory(net, truth, noise, route_noise=None, sigma=0., *, override=None, force_uniform=False):
+def trajectory(net, truth, noise, route_noise=None, sigma=0., *, override=None, force_uniform=False, design_noise=None):
     batch, horizon = noise.shape[:2]
     state = net.initial(batch)
     actions, ys, tokens, records, states = [], [], [], [], []
     for t in range(horizon):
         eps = None if route_noise is None else route_noise[:,t]
         hook = override[1] if override is not None and t == override[0] else None
-        x, info = net.step(state,actions,t,eps,sigma,hook,force_uniform)
+        kwargs = {} if design_noise is None else {"design_noise": design_noise[:, t]}
+        x, info = net.step(state,actions,t,eps,sigma,hook,force_uniform,**kwargs)
         y = net.model.mean(truth,x)+net.model.sigma*noise[:,t]
         token = net.model.token(x,y)
         state = net.observe(state,token)

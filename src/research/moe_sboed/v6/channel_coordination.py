@@ -34,12 +34,46 @@ def discrete_kl(log_p, log_q):
     return (log_p.exp() * (log_p-log_q)).sum(-1)
 
 
-def posterior_branch_credit(prefix, log_likelihoods, *, remaining_entropy=False):
+def crossfit_entropy_credit(raw, entropy, score_norm2, group):
+    """Fit the control coefficient on the opposite half of each same-stage group."""
+    if group < 2 or raw.numel() % group:
+        raise ValueError('Entropy control requires complete groups of at least two episodes')
+    control = (raw - entropy).reshape(-1, group)
+    weights = score_norm2.reshape_as(control)
+    raw_groups = raw.reshape_as(control)
+    def coefficient(columns):
+        c = control[:, columns]
+        wc = weights[:, columns] * c
+        denom = (wc * c).sum(-1, keepdim=True)
+        safe_denom = torch.where(denom > 0, denom, torch.ones_like(denom))
+        return ((wc * raw_groups[:, columns]).sum(-1, keepdim=True) / safe_denom).clamp(0, 1)
+
+    middle = group // 2
+    left, right = slice(None, middle), slice(middle, None)
+    entropy_groups = entropy.reshape_as(control)
+    def blend(columns, peers):
+        alpha = coefficient(peers)
+        return (1 - alpha) * raw_groups[:, columns] + alpha * entropy_groups[:, columns]
+
+    return torch.cat((blend(left, right), blend(right, left)), -1).reshape_as(raw)
+
+
+def posterior_branch_credit(prefix, log_likelihoods, *, remaining_entropy=False,
+                            entropy_peer_group=None, score_norm2=None):
     """Rao–Blackwellized signed remaining sPCE gain; dimensions B x 2 x (K+1)."""
     log_prior = prefix.log_softmax(-1)
     joint = log_prior[:, None] + log_likelihoods
     log_branch = joint.logsumexp(-1).log_softmax(1)
     log_post = joint.log_softmax(-1)
+    if entropy_peer_group is not None:
+        if remaining_entropy or score_norm2 is None:
+            raise ValueError('Cross-fitted entropy credit needs score weights and the KL target')
+        signed_mass = log_branch.exp() * log_branch.new_tensor([1., -1.])
+        # An impossible hypothesis contributes zero even when its log density is -inf.
+        ratio = torch.where(torch.isneginf(log_post), 0., log_post - log_prior[:, None])
+        raw = (signed_mass * (log_post.exp() * ratio).sum(-1)).sum(-1)
+        entropy = (signed_mass * -torch.special.entr(log_post.exp()).sum(-1)).sum(-1)
+        return crossfit_entropy_credit(raw, entropy, score_norm2, entropy_peer_group)
     if remaining_entropy:
         # Subtract the latent-specific baseline -log w_l from realized gain.
         # Given the prefix and particle l this term is independent of route sign.

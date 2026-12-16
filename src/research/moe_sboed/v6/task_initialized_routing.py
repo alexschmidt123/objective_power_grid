@@ -64,6 +64,9 @@ def initialize_experts(encoder, experts, horizon, hypothesis_seed):
                 fresh_training_episodes=0, inherited_checkpoints=0)
 
 
+LOCATION_PROBE_SCALE = 4.0
+
+
 def design_shifts(features, head, feasible):
     """One batched head call for uniform and four double-odds soft preferences."""
     g = features.new_full((5, 4), .2)
@@ -71,7 +74,7 @@ def design_shifts(features, head, feasible):
     g[1:].diagonal().fill_(.4)
     slots = (features.unsqueeze(-3) * g[..., None]).flatten(-2)
     actions = feasible(head(slots))
-    return ((actions[..., 1:, :] - actions[..., :1, :]) / 4).flatten(-2)
+    return ((actions[..., 1:, :] - actions[..., :1, :]) / LOCATION_PROBE_SCALE).flatten(-2)
 
 
 class EffectRouter(nn.Module):
@@ -88,3 +91,40 @@ class EffectRouter(nn.Module):
         base, direction = self.read(state).split((4, 2), -1)
         logits = base + (shifts * direction.unsqueeze(-2)).sum(-1)
         return (10 * torch.tanh(logits/10)) @ self.basis
+
+
+class RelativeFeatureRouter(nn.Module):
+    """Score the same type of intervention for every expert at a given history."""
+
+    def __init__(self, state_width, basis, *, quadratic=False):
+        super().__init__()
+        self.state_width = state_width
+        self.quadratic = quadratic
+        self.query = nn.Sequential(nn.Linear(state_width, 64), nn.SiLU(), nn.Linear(64, 133 if quadratic else 130))
+        nn.init.zeros_(self.query[-1].weight)
+        nn.init.zeros_(self.query[-1].bias)
+        self.register_buffer('basis', basis.detach().clone(), persistent=False)
+
+    def forward(self, inputs):
+        context, features, shifts = inputs.split((self.state_width, 4 * 128, 4 * 2), dim=-1)
+        vectors = features.unflatten(-1, (4, 128))
+        relative = vectors - vectors.mean(dim=-2, keepdim=True)
+        readout = self.query(context)
+        direction, physical = readout[..., :128], readout[..., 128:130]
+        scores = (relative * direction.unsqueeze(-2)).sum(-1) / math.sqrt(128)
+        shifts = shifts.unflatten(-1, (4, 2))
+        scores = scores + (shifts * physical.unsqueeze(-2)).sum(-1)
+        if self.quadratic:
+            # design_shifts returns displacements divided by the location bound.
+            dx, dy = (LOCATION_PROBE_SCALE * shifts).unbind(-1)
+            terms = torch.stack((dx.square(), 2 * dx * dy, dy.square()), dim=-1)
+            scores = scores + (terms * readout[..., 130:].unsqueeze(-2)).sum(-1)
+        return (10 * torch.tanh(scores / 10)) @ self.basis
+
+
+def shared_feature_head():
+    return nn.Sequential(nn.Linear(128, 32), nn.ReLU(), nn.Linear(32, 2))
+
+
+def sum_expert_slots(slots):
+    return slots.unflatten(-1, (4, 128)).sum(-2)

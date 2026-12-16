@@ -1,5 +1,7 @@
 # Independent staged information V6
 
+**RETIRED_NO_RESTART · December 12, 2026.** Historical method description and results. [Retirement record](../../configs/moe_sboed/v6/retired_no_restart.json)
+
 ## Full-bank result from the previous checkpoint
 
 Sapelo2 CPU array 50718808 replayed all 2,000 original T30 cases with the frozen float64 scorer and one million prior contrasts. Each case received an independent deterministic-seed routing noise tensor. The two interventions shared that tensor, latent truth and observation innovations, and regenerated the complete trajectory. The learned policy added noise of SD 0.15 to its three identifiable mean logits. The control replaced those means by zero and added identical noise, retaining the fourth zero reference. The center in logit space corresponds to equal weights. The finite-noise expectation of each gate can differ slightly from one quarter. Both interventions used the same trained actor, SHA-256 a0b45f937b70caeffd3f99c14884657a822c51f32e9b2c866bf6f8303f697c74.

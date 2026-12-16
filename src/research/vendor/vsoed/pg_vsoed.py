@@ -690,24 +690,7 @@ class PGvsOED(VSOED):
             if self.use_encoder: self.encoder_critic_lr_scheduler.step()
             self.critic_lr_scheduler.step()
 
-            # Train actor
-            if not self.use_encoder:
-                X_actor = X_critic[..., :-self.n_design]
-                designs = self.actor_net(X_actor)
-                X = torch.cat([X_actor, designs], dim=-1)
-                output = -self.critic_net(X).mean()
-            else:
-                designs = self.actors(self.ds_hist[:, :-1], self.ys_hist[:, :-1], self.xps_hist[:, :-1])
-                output = -self.critics(self.ds_hist[:, :-1], self.ys_hist[:, :-1], self.xps_hist[:, :-1], 
-                    designs, state_no_grad=True).mean()
-                self.encoder_actor_optimizer.zero_grad()
-            self.actor_optimizer.zero_grad()
-            output.backward()
-            self.actor_optimizer.step()
-            self.actor_lr_scheduler.step()
-            if self.use_encoder: 
-                self.encoder_actor_optimizer.step()
-                self.encoder_actor_lr_scheduler.step()
+            self.update_actor(X_critic)
 
             for param, target_param in zip(self.actor_net.parameters(), self.actor_target_net.parameters()):
                 target_param.data.copy_(self.lr_target * param.data + (1 - self.lr_target) * target_param.data)
@@ -736,6 +719,26 @@ class PGvsOED(VSOED):
             self.dowel.logger.pop_prefix()
             self.dowel.logger.dump_all()
             
+    def update_actor(self, X_critic):
+        # Train actor
+        if not self.use_encoder:
+            X_actor = X_critic[..., :-self.n_design]
+            designs = self.actor_net(X_actor)
+            X = torch.cat([X_actor, designs], dim=-1)
+            output = -self.critic_net(X).mean()
+        else:
+            designs = self.actors(self.ds_hist[:, :-1], self.ys_hist[:, :-1], self.xps_hist[:, :-1])
+            output = -self.critics(self.ds_hist[:, :-1], self.ys_hist[:, :-1], self.xps_hist[:, :-1],
+                designs, state_no_grad=True).mean()
+            self.encoder_actor_optimizer.zero_grad()
+        self.actor_optimizer.zero_grad()
+        output.backward()
+        self.actor_optimizer.step()
+        self.actor_lr_scheduler.step()
+        if self.use_encoder:
+            self.encoder_actor_optimizer.step()
+            self.encoder_actor_lr_scheduler.step()
+
     def design_perturbation(self, designs, scale):
         return torch.randn(designs.shape) * scale
 

@@ -232,6 +232,8 @@ def main():
     ap.add_argument('--staged-information',action='store_true');ap.add_argument('--moe-sboed-v6',action='store_true')
     ap.add_argument('--profile',action='store_true');ap.add_argument('--charged-seconds',type=int,default=0)
     a=ap.parse_args();cfg=yaml.safe_load(a.config.read_text())
+    from src.research.v6_retirement import check_training
+    check_training(a.config, cfg)
     for name in ('benchmark','training'):
         assert sha(Path(cfg[name+'_lock']))==cfg[name+'_lock_sha256']
     base=yaml.safe_load(Path(cfg['training_lock']).read_text())

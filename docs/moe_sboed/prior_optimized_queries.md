@@ -1,5 +1,7 @@
 # Prior-optimized V6 and V6-Uniform, seed 101
 
+**RETIRED_NO_RESTART · December 12, 2026.** Historical method description and results. [Retirement record](../../configs/moe_sboed/v6/retired_no_restart.json)
+
 Both variants independently initialize their policy from the same known prior and original likelihood. The initialization ranks 38 feasible query candidates under prior cubature. Geometry uses a maximum-variance direction. Discrimination uses a one-step information probe and two complementary probes selected by a predictive entropy bound. Sensitivity maximizes the prior-scaled local Fisher log determinant. Opportunity ranks first probes by information plus the expected value of an observation-dependent best follow-up under a two-step approximation. These commands initialize internal feature queries. The network maps the soft sum of four normalized 128-dimensional expert outputs to the physical action. Learned routing uses the existing likelihood-conditioned suffix replay and stochastic deployment SD of 0.15. Uniform uses four equal weights.
 
 The run manifest records the prior computations and observed setup time. Each H100 profile is charged to its own production allowance. All four use 14,000 uniform-phase plus 6,000 joint-phase updates, 2,000 fresh production episodes per update and 2,000 prior contrasts. Frozen evaluation uses float64, 2,000 cases and one million contrasts. Only seed 101 and sPCE were submitted. V2, V4 and canonical V5 are continued-training internal references. Their total historical training costs are incomplete.

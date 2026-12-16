@@ -7,7 +7,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .task_initialized_routing import EffectRouter, design_shifts, initialize_experts
+from .task_initialized_routing import (EffectRouter, RelativeFeatureRouter, design_shifts,
+                                       initialize_experts, shared_feature_head, sum_expert_slots)
 from src.research.vendor.vsoed.pg_vsoed import PGvsOED
 from tools.moe_sboed.v6.information_experts import group_stages
 
@@ -17,18 +18,28 @@ class NativeCollaborativeActor(nn.Module):
         super().__init__()
         self.horizon = horizon
         self.uniform = uniform
+        self.register_buffer("active_expert_mask", None, persistent=False)
         self.normalized_fusion = cfg.get("normalized_expert_fusion", False)
         self.encoder = nn.Sequential(nn.Linear(horizon + 3*(horizon-1), 128), nn.ReLU(),
                                      nn.Linear(128, 128), nn.ReLU())
+        self.shared_features = cfg.get('shared_feature_coordination', False)
+        if self.shared_features and not cfg.get('task_initialized_routing'):
+            raise ValueError('Shared feature coordination requires task-initialized routing')
+        width = 128 if self.shared_features else 64
         self.experts = nn.ModuleList()
         for seed in cfg['expert_seeds']:
             with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
                 torch.manual_seed(seed)
                 self.experts.append(nn.Sequential(nn.Linear(128, 128), nn.ReLU(),
-                                                  nn.Linear(128, 64), nn.ReLU()))
+                                                  nn.Linear(128, width), nn.ReLU()))
+                if self.shared_features:
+                    self.experts[-1].append(nn.LayerNorm(width, elementwise_affine=False, eps=1e-5))
+        if self.shared_features and self.normalized_fusion:
+            raise ValueError("These two fusion architectures are mutually exclusive")
         self.router = nn.Linear(128, 4)
-        self.decision = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 2))
-        self.task_heads = nn.ModuleList(nn.Linear(64,n) for n in (16,8,5,1))
+        self.decision = (shared_feature_head() if self.shared_features else
+                         nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 2)))
+        self.task_heads = nn.ModuleList(nn.Linear(width,n) for n in (16,8,5,1))
         nn.init.zeros_(self.router.weight)
         nn.init.zeros_(self.router.bias)
         self.router.requires_grad_(False)
@@ -37,7 +48,8 @@ class NativeCollaborativeActor(nn.Module):
         self.calibration = None
         self.probe_decodes = 0
         if cfg.get('task_initialized_routing', False):
-            self.router = EffectRouter(129, self.basis)
+            self.router = (RelativeFeatureRouter(129, self.basis) if self.shared_features
+                           else EffectRouter(129, self.basis))
             self.router.requires_grad_(False)
             self.calibration = initialize_experts(self.encoder, self.experts, horizon, cfg['hypothesis_seed'])
             self.register_buffer('remaining', torch.arange(horizon, 0, -1).to(self.basis) / horizon)
@@ -46,7 +58,7 @@ class NativeCollaborativeActor(nn.Module):
         self.record = None
 
     def mean(self, encoded):
-        if isinstance(self.router, EffectRouter):
+        if isinstance(self.router, (EffectRouter, RelativeFeatureRouter)):
             return self.router(encoded)
         return (10 * torch.tanh(self.router(encoded) / 10)) @ self.basis
 
@@ -61,29 +73,58 @@ class NativeCollaborativeActor(nn.Module):
         return F.layer_norm(projected, (projected.size(-1),), eps=1e-5)
 
     def decode_slots(self, slots):
+        if self.shared_features:
+            return self.decision(sum_expert_slots(slots))
         if not self.normalized_fusion:
             return self.decision(slots)
         hidden = slots.unflatten(-1, (len(self.experts), -1)).sum(-2)
         return self.decision[2](F.relu(hidden + self.decision[0].bias))
 
     def routing_state(self, x, encoded, features):
-        if not isinstance(self.router, EffectRouter):
+        if not isinstance(self.router, (EffectRouter, RelativeFeatureRouter)):
             return encoded
         shifts = design_shifts(features, self.decode_slots, lambda z: -4 + 8*z.sigmoid())
         self.probe_decodes += 5 * (x.numel() // x.size(-1))
         rem = (x[..., :self.horizon] @ self.remaining).unsqueeze(-1)
+        if self.shared_features:
+            return torch.cat((encoded, rem, features.flatten(-2), shifts), -1)
         return torch.cat((encoded, rem, shifts), -1)
 
-    def weighted_slots(self, x, eps=None):
-        encoded = self.encoder(x)
-        features = self.fusion_features(encoded)
-        if self.uniform:
+    def set_active_experts(self, indices):
+        """Set an inference-only subset, using zero-based expert indices."""
+        if self.training:
+            raise RuntimeError("Expert masks require evaluation mode")
+        count = len(self.experts)
+        indices = tuple(indices)
+        if (not indices or len(set(indices)) != len(indices)
+                or any(type(i) is not int or not 0 <= i < count for i in indices)):
+            raise ValueError("Expected a nonempty subset of distinct expert indices")
+        mask = torch.zeros(count, device=self.basis.device, dtype=torch.bool)
+        mask[list(indices)] = True
+        self.active_expert_mask = None if len(indices) == count else mask
+
+    def gate_weights(self, x, encoded, features, eps=None, force_uniform=False):
+        mask = self.active_expert_mask
+        if mask is not None and self.training:
+            raise RuntimeError("Expert masks require evaluation mode")
+        if self.uniform or force_uniform:
             gates = torch.full_like(features[...,0], .25)
+            if mask is not None:
+                gates = mask.to(features) / mask.sum()
         else:
             logits = self.mean(self.routing_state(x, encoded, features))
             if eps is not None:
                 logits = logits + self.sigma * eps
-            gates = (logits @ self.basis.T).softmax(-1)
+            expert_logits = logits @ self.basis.T
+            if mask is not None:
+                expert_logits = expert_logits.masked_fill(~mask, -torch.inf)
+            gates = expert_logits.softmax(-1)
+        return gates
+
+    def weighted_slots(self, x, eps=None):
+        encoded = self.encoder(x)
+        features = self.fusion_features(encoded)
+        gates = self.gate_weights(x, encoded, features, eps)
         return (gates.unsqueeze(-1)*features).flatten(-2)
 
     def action(self, x, eps):
@@ -114,6 +155,8 @@ class SharedExpertCritic(nn.Module):
         self.design_dim = design_dim
         slot_dim = (len(actor.experts)*actor.decision[0].out_features if actor.normalized_fusion
                     else actor.decision[0].in_features)
+        if actor.shared_features:
+            slot_dim = len(actor.experts) * actor.decision[0].in_features
         self.value = nn.Sequential(nn.Linear(slot_dim + design_dim, 128), nn.ReLU(),
                                    nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 1))
 
@@ -255,7 +298,9 @@ class RoutedNative(PGvsOED):
         progress = self.update / max(1,self.n_update-1)
         actor.sigma = self.cfg['router_sigma_start']*(1-progress)+self.cfg['deployment_sigma']*progress
         self.actor_target_net.sigma = actor.sigma
-        capture = self.initial_collection_done and not actor.uniform
+        capture = self.initial_collection_done and not actor.uniform and not self.cfg.get("joint_actor")
+        if self.policy_cycle:
+            capture = capture and self.router_turn()
         actor.record = [] if capture else None
         self.exploration_trace = [] if capture else None
         try:
@@ -330,7 +375,7 @@ class RoutedNative(PGvsOED):
         x = prefix_input(ds,ys,stages)
         actor = self.actor_net
         encoded = actor.encoder(x)
-        if isinstance(actor.router, EffectRouter):
+        if isinstance(actor.router, (EffectRouter, RelativeFeatureRouter)):
             features = actor.fusion_features(encoded)
             encoded = actor.routing_state(x, encoded, features)
         if with_critic:
@@ -351,6 +396,8 @@ class RoutedNative(PGvsOED):
         return credit.to(ds),encoded
 
     def install_actor(self,cfg,uniform):
+        self.policy_cycle = cfg.get("expert_router_cycle")
+        self.expert_steps = 0
         self.fixed_uniform = uniform
         self.use_uniform_start = False
         self.cfg = cfg
@@ -371,9 +418,24 @@ class RoutedNative(PGvsOED):
         self.route_critic_rows = 0
         self.router_norm = 0.
         self.tasks = NativeTasks(self,cfg)
-        if not uniform:
+        if cfg.get("joint_actor"):
+            self.actor_net.router.requires_grad_(not uniform)
+        elif not uniform:
             self.route_optimizer = torch.optim.Adam(self.actor_net.router.parameters(),lr=cfg['router_lr'])
             self.route_scheduler = torch.optim.lr_scheduler.ExponentialLR(self.route_optimizer,gamma=cfg['lr_decay'])
+
+    def router_turn(self):
+        experts, router = self.policy_cycle
+        return not self.fixed_uniform and self.update % (experts + router) >= experts
+
+    def update_actor(self, X_critic):
+        # BA replay, posterior fitting and critic updates still run on every native iteration.
+        # The sampled router is active on both turns. Only one live policy optimizer steps.
+        if self.policy_cycle and self.router_turn():
+            self.apply_route_gradient()
+        else:
+            super().update_actor(X_critic)
+            self.expert_steps += 1
 
     def apply_route_gradient(self,*_):
         if not self.actor_net.uniform:

@@ -19,6 +19,10 @@ class TaskUpdate:
         self.rows = torch.randint(cfg['batch_size'], (self.count,), generator=rng)
         self.stages = torch.randint(net.horizon, (self.count,), generator=rng)
         self.parameters = list(net.experts.parameters()) + list(net.task_heads.parameters())
+        if hasattr(net, 'query_projections'):
+            self.parameters.extend(net.query_projections.parameters())
+        if net.prospective_tasks:
+            self.parameters.extend(net.head.parameters())
         self.gradients = [torch.zeros_like(p) for p in self.parameters]
         self.losses = self.gradients[0].new_zeros(4)
 
@@ -60,6 +64,12 @@ if __name__ == '__main__':
     os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
     main(CONFIG, CollaborativeSoft, route_flag='--collaborative-soft',
          additional_configs=(CONFIG.with_name('collaborative_task_init_effect_router.yaml'),
+                             CONFIG.with_name('collaborative_shared_features.yaml'),
+                             CONFIG.with_name('collaborative_action_discrimination.yaml'),
+                             CONFIG.with_name('collaborative_quadratic_routing.yaml'),
+                             CONFIG.with_name('collaborative_prospective_tasks.yaml'),
+                             CONFIG.with_name('collaborative_shared_features_crossfit_credit.yaml'),
+                             CONFIG.with_name('collaborative_shared_features_uniform_design.yaml'),
                              CONFIG.with_name('collaborative_soft_ba_coverage.yaml'),
                              CONFIG.with_name('collaborative_soft_t30_joint8k.yaml'),
                              CONFIG.with_name('collaborative_soft_t15_single_phase_8k.yaml'),

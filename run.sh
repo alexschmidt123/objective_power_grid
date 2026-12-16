@@ -173,8 +173,17 @@ for _scope_arg in "${_scope_args[@]}"; do
     fi
     if [[ "$_scope_arg" == "--moe-sboed-v6" ]]; then
         for arg in "${_scope_args[@]}"; do
+            if [[ "$arg" == "--predictive-innovation" ]]; then
+                exec python3 -m tools.moe_sboed.v6.predictive_innovation "${_scope_args[@]}"
+            fi
+            if [[ "$arg" == "--native-collaborative" ]]; then
+                exec python3 -m tools.moe_sboed.v6.native_collaborative "${_scope_args[@]}"
+            fi
             if [[ "$arg" == "--collaborative-soft" ]]; then
                 exec python3 -m tools.moe_sboed.v6.collaborative_soft "${_scope_args[@]}"
+            fi
+            if [[ "$arg" == "--soft-mixture-audit" ]]; then
+                exec python3 -m tools.moe_sboed.v6.soft_mixture_audit "${_scope_args[@]}"
             fi
             if [[ "$arg" == "--routing-specialization" ]]; then
                 exec python3 -m tools.moe_sboed.v6.routing_specialization "${_scope_args[@]}"

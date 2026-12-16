@@ -1,0 +1,47 @@
+SLIDE 1 — MoE-sBOED chooses where to measure next
+
+Goal: locate two hidden sources using 15 or 30 noisy sensor measurements. Each decision is a continuous 2D location in [−4, 4]².
+Past locations and observations → 128-dimensional history encoding → four expert feature vectors. A router uses the history, posterior uncertainty and predicted changes in sensor location to weight the experts. A shared 128 → 32 → 2 decoder turns their weighted sum into the next sensor location.
+Benchmark: Foster et al., Deep Adaptive Design, ICML 2021, §6.1. https://proceedings.mlr.press/v139/foster21a/foster21a.pdf#page=7
+
+SLIDE 2 — What the four experts learn
+
+E1 | Coarse location. Predict the fraction of the two sources in each of 16 spatial regions. Splitting both coordinates at −1, 0 and 1 gives a 4 × 4 grid. One source in a cell gives it a target of 0.5. Both sources in the same cell give it 1. The grid is an auxiliary training choice. Sensor placement stays continuous.
+E2 | Discrimination. Predict eight log-likelihood differences between pairs of possible source configurations.
+E3 | Geometry. Predict the source midpoint and measures of separation that stay the same if the two sources exchange labels.
+E4 | Future information. Predict the discounted remaining change in posterior log density at the true source locations.
+All four experts run at each decision. Their training heads read the same 128-dimensional expert features that enter the mixture.
+
+SLIDE 3 — What shared-prefix training means
+
+“Shared” refers to the expert feature space and common decoder. A “prefix” is the first k locations and observations of an episode.
+Example: for a 15-step episode with k = 6, the design objective is 0.10 × sPCE after step 6 + 0.90 × sPCE after step 15. Both scores reuse the same simulated episode and 10,000 prior contrasts.
+The intermediate step rotates across training updates. Benchmark evaluation uses the terminal score at T = 15 or T = 30.
+
+SLIDE 4 — Full-horizon expected information gain
+
+Location finding, seed 101. Values are full-horizon sPCE EIG in nats, mean ± one Monte Carlo standard error across 2,000 matched evaluation cases with 1,000,000 prior contrasts.
+
+Policy                                      T = 15               T = 30
+MoE-sBOED, shared-prefix                    10.4943 ± 0.0530     12.4671 ± 0.0370
+Same checkpoint, uniform routing            10.4883 ± 0.0527     12.5325 ± 0.0364
+MoE-sBOED, original terminal-only 10k       10.3676 ± 0.0530     12.4827 ± 0.0354
+Original checkpoint, uniform routing        10.3832 ± 0.0530     12.5076 ± 0.0354
+vsOED                                       10.0896 ± 0.0577     12.4427 ± 0.0421
+RL-sBOED                                    8.8681 ± 0.0520      11.1916 ± 0.0415
+DAD                                         8.4144 ± 0.0495      10.3141 ± 0.0485
+ScoreBED                                    8.3327 ± 0.0555      10.9988 ± 0.0462
+Fixed design                                6.8082 ± 0.0406      8.8159 ± 0.0387
+Random design                               5.9920 ± 0.0465      8.2182 ± 0.0453
+
+T = 15: shared-prefix learned minus vsOED was +0.4047 ± 0.0667 nats. Learned minus uniform routing on the same checkpoint was +0.0060 ± 0.0156 nats. Both differences are paired across cases.
+
+T = 30: shared-prefix learned minus vsOED was +0.0244 ± 0.0511 nats. Learned minus uniform routing on the same checkpoint was -0.0655 ± 0.0199 nats. Both differences are paired across cases.
+
+Speaker notes — inherited single-expert evaluations on the shared-prefix checkpoints.
+E1: T=15 9.1303 ± 0.0527, T=30 11.5997 ± 0.0427.
+E2: T=15 9.1572 ± 0.0517, T=30 11.4729 ± 0.0427.
+E3: T=15 9.3538 ± 0.0529, T=30 11.4112 ± 0.0460.
+E4: T=15 9.2742 ± 0.0522, T=30 11.2248 ± 0.0461.
+
+Training budgets differ by method. T=15 external scores use the LabPC RTX 4090 cohort. T=30 external scores use archived seed-101 checkpoints on the canonical bank. Case-level errors describe uncertainty for this training seed.

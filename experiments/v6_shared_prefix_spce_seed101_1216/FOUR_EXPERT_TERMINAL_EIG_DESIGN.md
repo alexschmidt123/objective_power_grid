@@ -1,0 +1,60 @@
+# Four-expert MoE-sBOED for terminal information gain
+
+Architecture proposal, December 16, 2026. The measurements below describe the completed location checkpoints. The proposed policy has no measured score.
+
+## Current priority: improve the four experts with the mixture held fixed
+
+Give the approximate posterior a direct path into each expert. In the completed shared-feature checkpoint all experts consume only the history encoder output. The model separately computes posterior integration nodes and their masses, but their means and standard deviations enter the router. Under uniform fusion, that explicit belief summary has no direct path to the action decoder. The history encoder may already learn some of the same information.
+
+Let e(h) be the existing history feature, and let (z_j, w_j) be weighted nodes in the current approximate posterior over the inference target. Produce a fixed-width belief vector b = sum_j w_j phi(adapter(z_j)), where phi is a learned nonlinear feature map. A set encoder over the two sources inside each location particle should respect their exchangeability. For an ODE, the history and any dynamic state retain their time ordering. A grid adapter can encode network topology. The belief vector may include calibrated uncertainty and dependencies that a coordinate-wise mean misses. At the initial decision it summarizes the prior.
+
+Feed e(h) + P_i(b) to expert i, where each P_i is a small learned projection with zero-initialized output. Mix the resulting four features equally and apply the existing feasible design decoder. This adds one explicit information path and requires no search or branch simulation at deployment. All four experts can read the belief differently. For the previously specified information-role variant, the same path serves immediate discrimination, immediate refinement, later discrimination and later refinement. Those new task labels are a separate change.
+
+For the first comparison, keep the existing auxiliary targets, trainer, simulator, terminal scorer and method-specific schedule identical on the two sides. Both arms must use the same fixed-fusion training regime. Give the comparison model a parameter- and compute-accounted history-only projection in place of the belief projection. Keep posterior training supervised and detach the belief embedding at its interface to the density estimator, so design gradients update the projection and expert features without changing that estimator's meaning. A fresh independently trained uniform model and a previously learned checkpoint evaluated with uniform fusion have different training histories.
+
+The first implementation check is equality of complete trajectories and full-horizon scores to the matched uniform reference at zero initialization under common draws. Primary performance is the paired full-horizon EIG change on the frozen evaluation. Strong auxiliary prediction, posterior log scores, or training sPCE alone cannot establish improvement. Record added projection/embedding latency and total training/preparation separately. The possible benefit is empirical: a redundant or miscalibrated posterior could give no improvement. The routing modifications described below remain an alternative outside the current fixed-fusion comparison.
+
+Both horizons finished on LabPC. In the fixed-uniform inference view of the completed checkpoint, shared-prefix minus original 10k is +0.10510 ± 0.04991 nats at T=15 and +0.02495 ± 0.03985 at T=30. Versus the registered external vsOED comparator these paired differences are +0.39868 ± 0.06651 and +0.08983 ± 0.05064 nats respectively. Errors are evaluation-case MCSE at training seed 101.
+
+## Why change the policy
+
+On the 2,000 matched location cases, learned minus same-checkpoint uniform routing was +0.0060 ± 0.0156 nats at T=15 and −0.0655 ± 0.0199 at T=30 (paired case MCSE, seed 101). At T=30 uniform scored 12.5325 nats, the strongest inherited single pathway scored 11.5997 and the historical V2 learned checkpoint scored 12.9294 with different training provenance. The original learned deployment includes routing noise. Comparing it with fixed uniform changes the mean weights and removes the noise together.
+
+A second issue appears in the training logs. With 10,000 prior contrasts the terminal sPCE score is bounded above by log(10,001) = 9.2104 nats. Across the 40 logged updates numbered 19,025 through 20,000, the mean T=30 terminal training score was 9.1440 nats and the true particle received over 99% of the normalized mass in 85.51% of episodes on average. T=15 gave 8.6583 nats and 43.83%. These are training-bank diagnostics. A saturated training score can offer little discrimination between two informative actions even when their scientific value differs.
+
+## Decision architecture
+
+1. Encode the ordered observed design–measurement history and the remaining horizon. Derive a belief embedding from observed data. The adapter provides observations, action encoding and feasible-action map. Keep physical units, bounds, allowed information and chronology specific to the application.
+2. Four independently parameterized experts each return a feature vector. One decoder produces a feasible reference design from their equal-weight average. Four fixed decoder probes give one expert 0.40 and the others 0.20. Only the decoder is evaluated for these probes. Discrete adapters describe proposals through feasible categorical probabilities or valid candidate identities.
+3. Evaluate all four information heads on the same candidate action and on the reference. For each probe form the four predicted changes in information relative to the reference. A small shared gate reads these changes, the history, remaining horizon and belief embedding, and outputs four mixture logits. Initialize its final layer to zero. The resulting soft gate initially reproduces uniform fusion for identical encoder, expert and decoder parameters. It can learn both favorable and unfavorable deviations from that reference.
+4. Apply any explicit availability mask before normalizing the weights. Require at least one available expert. For an inherited-subset evaluation also form the reference and probes using only available experts and remove masked features from the gate inputs. For m available experts, use reference weights 1/m and give the favored expert 2/(m+1) and each remaining expert 1/(m+1) for its probe. With one expert, skip the probes and return its decoded action. Distinguish arithmetic inactivity from saved execution time.
+5. Decode the final weighted feature sum once. Train and score the actual resulting action and subsequent adaptive trajectory, since nonlinear decoding prevents inferring the return of the blend from the returns of individual probes. A deterministic learned gate is the basic deployment candidate for continuous design. Evaluate the pre-existing stochastic gate, its noise-free mean-logit policy, and uniform separately for diagnosis. No simulator calls or iterative design optimization are needed during deployment.
+
+## Four information heads
+
+Let Z be the scientific inference target and let C=f(Z) be a prespecified coarse scientific hypothesis. For a fixed observed history and candidate action, Y is the next observation and F is the later adaptive history under the continuation policy. The chain rule decomposes the expected remaining information into:
+
+- E1: I(C;Y), discrimination by the next observation.
+- E2: I(Z;Y | C), refinement by the next observation.
+- E3: I(C;F | Y), discrimination still available after that observation.
+- E4: I(Z;F | Y,C), refinement still available after that observation.
+
+Each head reads its expert features and an encoding of the candidate action. Terminal training utility concerns all four quantities, and the learned mixture weights apply to features. They are not fitted coefficients in the information identity.
+
+For offline supervision use a consistent posterior factorization q(C | h) q(Z | C,h) on the support of the scientific target. One simulated branch starting at h, reaching h′ after the candidate, and finishing at H supplies four sample labels: coarse log posterior change h→h′, conditional fine log posterior change h→h′, coarse change h′→H, conditional fine change h′→H. At the final step the last two labels are identically zero. Conditional values average over simulated truths and observations appropriate to the prefix. Realized sample labels may be negative. Learn and assess the posterior with proper scoring on fresh histories; approximate posterior changes need not be unbiased estimators of the four true information terms.
+
+To train action comparisons, sample a reference and one prespecified alternative at selected offline histories. Branch at the decision, use matched exogenous randomness where the simulator permits, and regenerate all later actions and observations under the same continuation policy. Supervise differences in the four auxiliary returns and measure prediction of total paired terminal gain on separate development histories. A history-only target cannot distinguish candidate experiments at that history. Apply auxiliary label generation only offline and account for every additional rollout and scorer call.
+
+C is part of the scientific task specification. Location can use an unordered pair of cell indices with multiplicity if a joint spatial hypothesis is wanted. An SIR threshold or a grid component identity is appropriate only when it is a function of the registered target and scientifically relevant. Bijective reparameterizations and arbitrary splits can remove the scientific meaning of coarse versus fine. Without a defensible partition, report the limitation or use a separately identified unsplit-information ablation.
+
+## Policy objective and estimator
+
+Optimize the terminal information objective on full adaptive trajectories. Keep expert-head losses auxiliary and separate from the full-policy objective. With differentiable simulators, reparameterizable observations and continuous feasible-action maps, the design loss can propagate through the actual gate, decoder and subsequent actions. With discrete decisions or implicit simulators, use a compatible score-function or actor–critic update. Never differentiate through a discrete choice as if it were continuous.
+
+Measure the terminal estimator separately from the gate. For explicit likelihoods consider a posterior-proposal contrastive lower bound with its correct importance weighting and support, or a larger prior-contrast comparator at measured cost. For simulation-only settings a vsOED-style terminal variational objective is an alternative, conditional on posterior quality. Define likelihoods for the declared inference target, integrating nuisance uncertainty where required. Unequal variational and contrastive training scores cannot rank policies; evaluate policies within each application with its prespecified common scorer and randomness. The original fixed location evaluation stays frozen.
+
+## What would support an EIG improvement
+
+First isolate gate mean and deployment noise on fresh development cases with the existing checkpoint, then compare the revised gate and uniform fusion on the same experts. Separately train an independent uniform competitor and a comparable single network with the same information heads. To identify an estimator effect, cross the gate change with the training-estimator change while retaining the same terminal-vs-prefix objective within each comparison. Include the archived prefix model as a distinct reference. Freeze choices before evaluating on the original reference bank. Report terminal EIG, paired case MCSE, variability across training seeds, offline training and branch-generation time, and measured online design latency. The diagnostic target is higher terminal EIG than the strongest relevant competitor under disclosed compute.
+
+[DAD, Foster et al.](https://proceedings.mlr.press/v139/foster21a.html) · [vsOED, Shen et al.](https://arxiv.org/abs/2306.10430) · [Matched location EIG results](T15_T30_baseline_comparison.md)
