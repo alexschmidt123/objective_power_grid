@@ -1,0 +1,9 @@
+# Expert key gradient test for location finding
+
+Five matched seeds 101–105 at T=30 and 16,000 training contrasts. For each seed compare the [adaptive gate](../expert_gate/PROTOCOL.md), the same gate with only the expert key gradient stopped, and independently trained uniform. Reuse the completed seed-101 adaptive and uniform fits with verified checkpoint and protocol hashes. Thirteen fresh training jobs. No teacher, auxiliary roles, RL, inherited checkpoints, fine-tuning or restarts.
+
+All four experts begin at 25%. Within each seed match the initial encoder, independently initialized experts, decoder and simulator streams. Each seed increments the expert initialization seeds by 1,000. The original history query, stage logits, weighted features and decoder remain differentiable. The detached-key variant uses a surrogate gradient. This is an ablation, with no guarantee of improvement.
+
+Use 20,000 terminal sPCE updates with 2,000 trajectories each. Use the final checkpoint and the locked evaluation bank of 2,000 cases with one million prior contrasts and one positive truth. Compare detached minus adaptive and detached minus uniform by paired case SE for each seed and paired training-seed SE across seeds. The original seed motivated this test, so also inspect new seeds separately. A useful improvement should beat both controls across seeds. Step means, shuffled routing, forced uniform and inherited single paths are inference interventions only.
+
+Report preparation, profiling, training, scoring, device, CPU and GPU sampling and resource time from each job. CUDA-synchronized batch-one final design and simulated episode medians use 32 timed trials. Batch-16 throughput excludes scoring. The previous fits and development work are [separate costs](../expert_gate/RESULTS.md). The Slurm ceiling is 19 h 59 min per job. The training loop has no reference-time early stop.
